@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Office Siege 3D</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0e1014;
+      overflow: hidden;
+      font-family: system-ui, sans-serif;
+      color: #fff;
+      user-select: none;
+    }
+    #game { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+    .layer { position: fixed; inset: 0; pointer-events: none; }
+
+    #hud {
+      position: fixed; top: 0; left: 0; right: 0; height: 40px;
+      background: rgba(14, 16, 22, 0.72);
+      display: flex; align-items: center; gap: 22px; padding: 0 18px;
+      font-weight: bold; font-size: 16px; white-space: nowrap; pointer-events: none;
+    }
+    #hud .dim { color: #aab; }
+    #hpWrap { display: flex; align-items: center; gap: 10px; }
+    #hpBar { position: relative; width: 200px; height: 18px; background: #333a48; }
+    #hpFill { position: absolute; inset: 0 auto 0 0; background: #4fc36a; }
+    #stBar { position: absolute; left: 0; right: 0; bottom: -7px; height: 4px; background: #333a48; }
+    #stFill { height: 100%; width: 100%; background: #d8dde6; }
+    #hpText { position: absolute; left: 6px; top: 1px; font-size: 13px; }
+    #ammo { color: #ffd36b; min-width: 215px; }
+    #hud .right { margin-left: auto; display: flex; gap: 22px; }
+
+    #crosshair {
+      position: fixed; left: 50%; top: 50%; width: 26px; height: 26px;
+      transform: translate(-50%, -50%); pointer-events: none;
+    }
+    #crosshair::before, #crosshair::after {
+      content: ''; position: absolute; background: #e8344a;
+    }
+    #crosshair::before { left: 12px; top: 0; width: 2px; height: 26px; }
+    #crosshair::after { top: 12px; left: 0; height: 2px; width: 26px; }
+    #crosshair i {
+      position: absolute; left: 9px; top: 9px; width: 8px; height: 8px;
+      background: #0e1014; border-radius: 50%; border: 0;
+    }
+
+    #weapons {
+      position: fixed; left: 14px; bottom: 14px; display: flex; flex-direction: column; gap: 4px;
+      font-weight: bold; font-size: 14px; pointer-events: none;
+    }
+    #weapons div { background: rgba(14, 16, 22, 0.6); padding: 4px 10px; color: #cdd3e0; border-left: 3px solid transparent; }
+    #weapons div.cur { color: #ffd36b; border-left-color: #ffd36b; background: rgba(14, 16, 22, 0.8); }
+    #weapons div.locked { color: #6c7280; }
+    #minimap {
+      position: fixed; right: 14px; bottom: 14px; width: 330px;
+      border: 2px solid rgba(255, 255, 255, 0.25); background: rgba(14, 16, 22, 0.6);
+      pointer-events: none;
+    }
+    #minimap.big { width: min(96vw, 1200px); right: 2vw; bottom: 2vh; }
+
+    #vignette {
+      background: radial-gradient(ellipse at center, transparent 45%, rgba(200, 0, 0, 0.75) 100%);
+      opacity: 0;
+    }
+    #bloodScreen { width: 100%; height: 100%; opacity: 0; }
+    #hitDir {
+      position: fixed; left: 50%; top: 50%; width: 0; height: 0; opacity: 0; pointer-events: none;
+    }
+    #hitDir::before {
+      content: ''; position: absolute; left: -22px; top: -190px;
+      border-left: 22px solid transparent; border-right: 22px solid transparent;
+      border-bottom: 34px solid rgba(255, 40, 40, 0.85);
+    }
+
+    #boss {
+      position: fixed; top: 52px; left: 50%; transform: translateX(-50%); width: min(560px, 80vw);
+      text-align: center; font-weight: bold; font-size: 15px; letter-spacing: 2px; color: #ff8a8a;
+      text-shadow: 1px 1px 0 #000; pointer-events: none;
+    }
+    #bossBar { height: 12px; margin-top: 4px; background: rgba(14, 16, 22, 0.75); border: 1px solid rgba(255, 255, 255, 0.3); }
+    #bossFill { height: 100%; width: 100%; background: linear-gradient(#e04848, #a02020); }
+    #combo {
+      position: fixed; right: 24px; top: 34%; text-align: right; font-weight: bold; font-size: 22px;
+      color: #ffb347; text-shadow: 1px 1px 0 #000; pointer-events: none;
+    }
+    #comboBar { width: 160px; height: 4px; margin: 4px 0 0 auto; background: rgba(14, 16, 22, 0.6); }
+    #comboFill { height: 100%; background: #ffb347; }
+    #callout {
+      position: fixed; left: 50%; top: 18%; transform: translateX(-50%); opacity: 0; pointer-events: none;
+      font-weight: 900; font-size: 44px; letter-spacing: 3px; color: #ff5a3a; text-shadow: 2px 2px 0 #000; white-space: nowrap;
+    }
+    .perks { display: flex; gap: 20px; flex-wrap: wrap; justify-content: center; margin: 10px 16px; }
+    .perk {
+      width: 210px; padding: 22px 16px; background: #1d222c; border: 2px solid #3a4352; border-radius: 6px;
+      display: flex; flex-direction: column; gap: 10px; align-items: center; text-align: center; cursor: pointer;
+    }
+    .perk:hover { border-color: #ffd36b; background: #262c38; }
+    .perk i { font-style: normal; font-weight: bold; color: #ffd36b; border: 1px solid #ffd36b; border-radius: 4px; padding: 1px 8px; }
+    .perk b { font-size: 20px; }
+    .perk span { color: #cdd3e0; font-size: 15px; }
+    #banner {
+      position: fixed; left: 50%; top: 28%; transform: translateX(-50%);
+      background: rgba(14, 16, 22, 0.7); padding: 14px 40px; text-align: center;
+      opacity: 0; pointer-events: none;
+    }
+    #banner b { display: block; font-size: 40px; }
+    #banner span { color: #ffd36b; font-size: 18px; }
+
+    #notice {
+      position: fixed; left: 50%; top: 60%; transform: translateX(-50%);
+      font-weight: bold; font-size: 20px; color: #ff8a8a; opacity: 0;
+      text-shadow: 1px 1px 0 #000; pointer-events: none;
+    }
+
+    #popups div {
+      position: absolute; transform: translate(-50%, -50%);
+      font-weight: bold; font-size: 16px; text-shadow: 1px 1px 0 #000; white-space: nowrap;
+    }
+
+    #overlay {
+      position: fixed; inset: 0; background: rgba(10, 12, 18, 0.78);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; cursor: pointer;
+    }
+    #overlay h1 { font-size: 64px; margin: 0 0 30px; }
+    #overlay p { font-size: 20px; margin: 8px 16px; color: #cdd3e0; }
+    #overlay p:last-child { color: #ffd36b; }
+    .hidden { display: none !important; }
+  </style>
+  <script type="importmap">
+    { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    } }
+  </script>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <canvas id="bloodScreen" class="layer"></canvas>
+  <div id="vignette" class="layer"></div>
+  <div id="hitDir"></div>
+  <div id="popups" class="layer"></div>
+  <div id="crosshair"><i></i></div>
+  <div id="hud" class="hidden">
+    <div id="hpWrap"><span class="dim">HP</span><div id="hpBar"><div id="hpFill"></div><span id="hpText">100</span><div id="stBar"><div id="stFill"></div></div></div></div>
+    <div id="ammo">AMMO 12 / 60</div>
+    <div id="wave">WAVE 0</div>
+    <div id="left" class="dim">Coworkers left: 0</div>
+    <div id="sound" class="dim">SOUND ON (M)</div>
+    <div id="gore" class="dim">GORE OFF (B)</div>
+    <div class="right"><span id="score">SCORE 0</span><span id="best" class="dim">BEST 0</span></div>
+  </div>
+  <div id="weapons"></div>
+  <canvas id="minimap"></canvas>
+  <div id="boss" class="hidden"><span>THE CEO</span><div id="bossBar"><div id="bossFill"></div></div></div>
+  <div id="combo" class="hidden"><span id="comboText"></span><div id="comboBar"><div id="comboFill"></div></div></div>
+  <div id="callout"></div>
+  <div id="banner"><b></b><span></span></div>
+  <div id="notice"></div>
+  <div id="overlay"></div>
+  <script src="map.js"></script>
+  <script type="module" src="game.js"></script>
+</body>
+</html>
