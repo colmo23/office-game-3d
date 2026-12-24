@@ -129,6 +129,14 @@
     #overlay p { font-size: 20px; margin: 8px 16px; color: #cdd3e0; }
     #overlay p:last-child { color: #ffd36b; }
     .hidden { display: none !important; }
+    #splash { position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 18px; background: #14161c; color: #eef0f4; font-family: system-ui, sans-serif; transition: opacity 0.5s; }
+    #splash.done { opacity: 0; pointer-events: none; }
+    #splash h1 { margin: 0; font-size: clamp(30px, 6vw, 60px); letter-spacing: 3px; }
+    #splash h1 span { color: #ff4a4a; }
+    #splashBar { width: min(420px, 70vw); height: 10px; border-radius: 5px; background: #2b2f3a; overflow: hidden; }
+    #splashFill { width: 4%; height: 100%; border-radius: 5px; background: #ff4a4a; transition: width 0.25s; }
+    #splashText { color: #aab0bd; font-size: 15px; }
   </style>
   <script type="importmap">
     { "imports": {
@@ -139,6 +147,11 @@
 </head>
 <body>
   <canvas id="game"></canvas>
+  <div id="splash">
+    <h1>OFFICE SIEGE <span>3D</span></h1>
+    <div id="splashBar"><div id="splashFill"></div></div>
+    <div id="splashText" role="status">Loading…</div>
+  </div>
   <canvas id="bloodScreen" class="layer"></canvas>
   <div id="vignette" class="layer"></div>
   <div id="hitDir"></div>
@@ -162,6 +175,6 @@
   <div id="notice"></div>
   <div id="overlay"></div>
   <script src="map.js"></script>
-  <script type="module" src="game.js"></script>
+  <script type="module" src="game.js" onerror="document.getElementById('splashText').textContent = 'Could not load the game. Check your connection and reload.'"></script>
 </body>
 </html>

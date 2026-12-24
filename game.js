@@ -50,6 +50,24 @@ const WALL_H = 60, DESK_H = 16, EYE_H = 34, GUN_H = 27;
 const FLOOR_DROP = 75;  // the office is on the first floor; the street is one storey down
 const MOUSE_SENS = 0.0022;
 
+// ---------- Graphics quality ----------
+// Low swaps most PBR shading for Lambert. It's the default on integrated graphics; Q on the title screen changes it.
+const LOW = (() => {
+  try {
+    const q = localStorage.getItem('officeSiege3dQuality');
+    if (q) return q === 'low';
+  } catch (_) { /* storage unavailable */ }
+  const gl = document.createElement('canvas').getContext('webgl2');
+  const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  const name = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : '';
+  gl?.getExtension('WEBGL_lose_context')?.loseContext();
+  return /Intel(?!.*Arc)|SwiftShader|llvmpipe|Mali|Adreno/i.test(name);
+})();
+function toggleQuality() {
+  try { localStorage.setItem('officeSiege3dQuality', LOW ? 'high' : 'low'); } catch (_) { return; }
+  location.reload();
+}
+
 // ---------- Helpers ----------
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -75,6 +93,11 @@ const matCache = new Map();
 // Everything indoors uses PBR materials, lit partly by a reflection map captured in the office (bakeLighting()).
 const ENV_LIGHT = 0.6;  // how strongly that map lights and reflects in them
 function standard(opts) {
+  if (LOW && !(opts.metalness > 0.5)) {
+    const { roughness, metalness, envMapIntensity, ...rest } = opts;
+    return new THREE.MeshLambertMaterial(rest);
+  }
+  if (LOW) opts = { ...opts, metalness: 0.3 };  // there's no reflection map for bare metal to mirror
   return new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0, envMapIntensity: ENV_LIGHT, ...opts });
 }
 // Shared plain-coloured material. Lower `rough` for a sheen, `metal` for bare metal.
@@ -583,7 +606,10 @@ function clearWalk(ax, ay, bx, by) {
 // ---------- Scene ----------
 const canvas = document.getElementById('game');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// Resolution drops a step at a time if frames are slow (see adaptResolution).
+let resScale = 1;
+const applyResolution = () => renderer.setPixelRatio(Math.min(devicePixelRatio, LOW ? 1 : 2) * resScale);
+applyResolution();
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
@@ -591,6 +617,14 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color('#b9cfe2');
 // Street lamp heads light up as night falls (see updateMood).
+const splash = document.getElementById('splash');
+let progress = 0.1;  // three.js and this file are already in
+function showProgress(f, text) {
+  progress = Math.max(progress, f);  // never backwards, though the total grows as files are requested
+  document.getElementById('splashFill').style.width = progress * 100 + '%';
+  if (text) document.getElementById('splashText').textContent = text;
+}
+THREE.DefaultLoadingManager.onProgress = (url, done, total) => showProgress(0.1 + 0.75 * (done / total), 'Loading models…');
 const LAMP_HEAD = new THREE.MeshLambertMaterial({ color: '#f3eed8', emissive: '#000000' });
 scene.fog = new THREE.Fog('#b9cfe2', 500, 1900);
 const camera = new THREE.PerspectiveCamera(75, 1, 0.5, 3000);
@@ -1358,7 +1392,11 @@ function loadFurniture() {
       gltf.scene.updateMatrixWorld(true);
       gltf.scene.traverse((o) => {
         if (!o.isMesh) return;
-        o.material.envMapIntensity = ENV_LIGHT;
+        if (LOW) {
+          const { color, side, metalness } = o.material;
+          o.material = new THREE.MeshLambertMaterial({ color, side });
+          if (metalness > 0.9) o.material.color.multiplyScalar(0.8);
+        } else o.material.envMapIntensity = ENV_LIGHT;
         const inst = new THREE.InstancedMesh(o.geometry, o.material, f.spots.length);
         f.spots.forEach((m, i) => inst.setMatrixAt(i, m4.multiplyMatrices(m, o.matrixWorld)));
         inst.castShadow = inst.receiveShadow = true;
@@ -2122,30 +2160,30 @@ const roof = rectBox({ x: FX - 2, y: FY - 2, w: FW + 4, h: FH + 4 }, WALL_H + 0.
   }
 }
 
-// Draw the sun's shadows, and photograph the empty office from the open plan as the map its materials reflect.
-// Done on the next frame after `lightingStale` is set: at the start, and again once textures and furniture are in.
-let lightingStale = true, envTarget = null;
-THREE.DefaultLoadingManager.onLoad = () => { lightingStale = true; };
-loadFurniture().then(() => { lightingStale = true; });
+// What indoor materials reflect: a rough sketch of the office (pale walls, carpet, rows of light panels, a strip of
+// windows to the north). Much quicker to load than capturing the real scene, and as blurred reflections it looks the same.
+if (!LOW) {
+  const room = new THREE.Scene();
+  const slab = (color, gain, w, h, d, x, y, z) => {
+    const m = new THREE.Mesh(GEO.box, new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(gain), side: THREE.DoubleSide }));
+    m.scale.set(w, h, d);
+    m.position.set(x, y, z);
+    room.add(m);
+  };
+  slab('#b9b8b4', 0.8, 600, 60, 400, 0, -8, 0);         // walls and ceiling
+  slab('#8f8778', 0.6, 598, 1, 398, 0, -37, 0);         // carpet
+  slab('#a9c4dc', 1.3, 560, 34, 1, 0, -6, -198);        // windows
+  for (let x = -240; x <= 240; x += 80) for (let z = -160; z <= 160; z += 64) slab('#fffbe8', 7, 12, 0.5, 12, x, 21, z);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(room, 0, 1, 1000).texture;
+  pmrem.dispose();
+}
+// The sun's shadows are only drawn when `lightingStale` is set: at the start, and again once the furniture is in.
+let lightingStale = true;
+const furnitureLoaded = loadFurniture().then(() => { lightingStale = true; });
 function bakeLighting() {
   lightingStale = false;
-  const cube = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
-  const cubeCam = new THREE.CubeCamera(1, 3000, cube);
-  cubeCam.position.set(890, 40, 335);
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  dynamic.visible = camera.visible = false;
-  scene.environment = null;
   sun.shadow.needsUpdate = true;
-  PANEL_MAT.on.color.multiplyScalar(3);  // so they show up in reflections
-  cubeCam.update(renderer, scene);
-  PANEL_MAT.on.color.multiplyScalar(1 / 3);
-  dynamic.visible = camera.visible = true;
-  const old = envTarget;
-  envTarget = pmrem.fromCubemap(cube.texture);
-  scene.environment = envTarget.texture;
-  if (old) old.dispose();
-  pmrem.dispose();
-  cube.dispose();
 }
 
 // Everything per-game lives in this group so a restart can clear it in one go.
@@ -2285,7 +2323,7 @@ const CHAR_LOOKS = {
 const CHAR_H = 3.2;                      // model height (to the top of the head) in model units
 const CHAR_GAIT = { Walk: 2, Run: 3.5 };  // model units per second each clip covers at normal speed
 const CHAR = { models: {}, clips: {}, ready: false };
-(async () => {
+const charsLoaded = (async () => {
   try {
     const loader = new GLTFLoader();
     const all = await Promise.all(CHAR_FILES.map((n) => loader.loadAsync(`models/${n}.glb`)));
@@ -2491,9 +2529,10 @@ const GUN_FILES = [
   { name: 'Shotgun_ShortStock', len: 34 },
   { name: 'Bullpup_1', len: 40 },
 ];
+const gunsLoaded = [];
 {
   const loader = new GLTFLoader(), v = new THREE.Vector3();
-  GUN_FILES.forEach(({ name, len }, i) => loader.loadAsync(`models/guns/${name}.glb`).then((gltf) => {
+  GUN_FILES.forEach(({ name, len }, i) => gunsLoaded.push(loader.loadAsync(`models/guns/${name}.glb`).then((gltf) => {
     const slot = GUN_MODELS[i], m = gltf.scene;
     m.traverse((o) => { if (o.isMesh) { o.material = standard({ color: o.material.color, ...GUN_FINISH }); o.receiveShadow = true; } });
     m.updateMatrixWorld(true);
@@ -2517,7 +2556,7 @@ const GUN_FILES = [
     slot.muzzle = -box.max.x * s * slot.scale;
     slot.muzzleY = ((n ? ySum / n : box.max.y) * s + m.position.y) * slot.scale;
     if (player && player.w === i) showGun();
-  }).catch((err) => console.warn(`Gun model ${name} failed to load; keeping the box gun.`, err)));
+  }).catch((err) => console.warn(`Gun model ${name} failed to load; keeping the box gun.`, err))));
 }
 // Kept small and close so it never pokes through a wall the player is hugging.
 const GUN_REST = new THREE.Vector3(1.5, -1.5, -3.2);
@@ -2614,6 +2653,7 @@ addEventListener('keydown', (e) => {
   if (k === 'n') sfx.toggleMusic();
   if (state === 'perk' && k >= '1' && k <= '3') { choosePerk(+k - 1); return; }
   if (k === 'b') toggleGore();
+  if (k === 'q' && state === 'title') toggleQuality();
   if (k === 'v' && state === 'play') melee();
   if (state === 'play' && k >= '1' && k <= String(WEAPONS.length)) switchWeapon(+k - 1);
   if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
@@ -2621,7 +2661,7 @@ addEventListener('keydown', (e) => {
   if (k === 'r' && state === 'play') startReload();
   if (k === 'p' && state === 'play') pause();
   else if (k === 'p' && state === 'paused') resume();
-  if ((k === 'enter' || k === ' ') && state === 'title') { newGame(); lock(); }
+  if ((k === 'enter' || k === ' ') && state === 'title' && booted) { newGame(); lock(); }
   if (state === 'over' && overReady() && !e.repeat) {
     if (k === 'r' && checkpoint) { retryWave(); lock(); }
     else if (k === 'enter') { newGame(); lock(); }
@@ -2648,7 +2688,7 @@ document.addEventListener('mousedown', (e) => {
   }
   if (e.button === 2 && state === 'play' && locked()) { melee(); return; }
   if (e.button !== 0) return;
-  if (state === 'title') { newGame(); lock(); return; }
+  if (state === 'title') { if (booted) { newGame(); lock(); } return; }
   if (state === 'over') return;  // keyboard only, so a held trigger at death can't skip the screen
   if (state === 'paused') { resume(); return; }
   if (!locked()) { lock(); return; }
@@ -2670,6 +2710,7 @@ function resume() {
 
 // ---------- Game state ----------
 let state = 'title';
+let booted = false;  // set once the loading screen has gone
 let best = 0;
 try { best = +localStorage.getItem('officeSiege3dBest') || 0; } catch (_) { /* storage unavailable */ }
 
@@ -4010,7 +4051,7 @@ function drawHUD() {
       'Aim for the head: headshots do double damage. HR blocks body shots from the front, so get round her or go for the head.',
       'Better guns unlock as you survive: SMG at wave 2, shotgun at wave 4, machine gun at wave 6.',
       'Coffee restores health. Ammo boxes refill your reserve. Bullets fly over desks but not through walls.',
-      `Best score: ${best}   ·   Gore mode: ${goreOn ? 'ON' : 'OFF'} (press B)`,
+      `Best score: ${best}   ·   Gore mode: ${goreOn ? 'ON' : 'OFF'} (press B)   ·   Graphics: ${LOW ? 'LOW' : 'HIGH'} (press Q)`,
       'Click or press Enter to start',
     ]);
   } else if (state === 'perk') {
@@ -4081,7 +4122,7 @@ function updateMood(dt) {
   scene.fog.color.copy(scene.background);
   sun.intensity = 4 - 3.6 * t;
   sun.color.set('#ffe9c8').lerp(tmpC.set('#ffb070'), clamp(t * 2.5, 0, 1) * (1 - clamp((t - 0.5) * 2, 0, 1))).lerp(tmpC.set('#6a7ab0'), clamp((t - 0.5) * 2, 0, 1));
-  hemi.intensity = 0.55 - 0.1 * t;
+  hemi.intensity = (LOW ? 1.45 : 0.55) - 0.1 * t;  // Low has no reflection map to fill the shadows
   const nightF = clamp((t - 0.45) * 2.2, 0, 1);
   LAMP_HEAD.emissive.set('#ffe2a0').multiplyScalar(nightF);
   shadeStreet(1 - 0.86 * clamp(t * 1.3, 0, 1));
@@ -4102,6 +4143,17 @@ function updateMood(dt) {
     }
     if (p.m.material !== mat) p.m.material = mat;
   }
+}
+
+let slowT = 0, frameAvg = 1 / 60;
+function adaptResolution(dt) {
+  if (dt > 0.25 || state !== 'play') { slowT = 0; return; }  // a hitch or a background tab, not a slow GPU
+  frameAvg += (dt - frameAvg) * 0.05;
+  slowT = frameAvg > 1 / 45 ? slowT + dt : 0;
+  if (slowT < 1.5 || resScale <= 0.6) return;
+  slowT = 0;
+  resScale = Math.max(0.6, resScale * 0.85);
+  applyResolution();
 }
 
 function render() {
@@ -4126,6 +4178,7 @@ function render() {
 const STEP = 1 / 60;
 let last = performance.now(), acc = 0;
 function frame(now) {
+  adaptResolution((now - last) / 1000);
   acc += Math.min(0.1, (now - last) / 1000);
   last = now;
   while (acc >= STEP) {
@@ -4136,7 +4189,25 @@ function frame(now) {
   render();
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+// Wait for the models behind the loading screen, then get the shaders compiled before showing anything. Neither step
+// can hold the game up for good: missing models have stand-ins, and shaders compile on first use anyway.
+(async () => {
+  const atMost = (ms, p) => Promise.race([p, new Promise((r) => { setTimeout(r, ms); })]).catch((err) => console.warn(err));
+  const painted = () => new Promise((r) => { setTimeout(r, 50); });
+  await atMost(20000, Promise.all([charsLoaded, furnitureLoaded, ...gunsLoaded]));
+  showProgress(0.88, 'Switching the lights on…');
+  await painted();
+  await atMost(15000, renderer.compileAsync(scene, camera));
+  showProgress(0.96);
+  await painted();
+  render();
+  showProgress(1);
+  booted = true;
+  splash.classList.add('done');
+  setTimeout(() => splash.remove(), 600);
+  last = performance.now();
+  requestAnimationFrame(frame);
+})();
 
 // Exposed for debugging from the console.
-window.officeSiege = { get drawInfo() { return { ...renderer.info.render, env: !!scene.environment, furniture: Object.fromEntries(Object.entries(FURNITURE).map(([k, f]) => [k, f.standIns.parent ? 'boxes' : f.spots.length])) }; }, get mood() { return { night: mood.night, shade: streetShade, mats: streetMats && streetMats.length, bg: scene.background.getHexString() }; }, get perkChoices() { return perkChoices; }, setWave: (w) => { wave = w; }, spawn: (t, x, y) => spawnEnemy(t, x, y), get corpses() { return corpses; }, get wave() { return wave; }, set wave(v) { wave = v; }, startWave: () => startWave(), get state() { return state; }, get player() { return player; }, get enemies() { return enemies; }, kill: (i = 0, head = false) => killEnemy(i, { vx: Math.cos(player.yaw) * BULLET.speed, vy: Math.sin(player.yaw) * BULLET.speed, head }) };
+window.officeSiege = { get drawInfo() { return { ...renderer.info.render, low: LOW, resScale, ms: +(frameAvg * 1000).toFixed(1), furniture: Object.fromEntries(Object.entries(FURNITURE).map(([k, f]) => [k, f.standIns.parent ? 'boxes' : f.spots.length])) }; }, get mood() { return { night: mood.night, shade: streetShade, mats: streetMats && streetMats.length, bg: scene.background.getHexString() }; }, get perkChoices() { return perkChoices; }, setWave: (w) => { wave = w; }, spawn: (t, x, y) => spawnEnemy(t, x, y), get corpses() { return corpses; }, get wave() { return wave; }, set wave(v) { wave = v; }, startWave: () => startWave(), get state() { return state; }, get player() { return player; }, get enemies() { return enemies; }, kill: (i = 0, head = false) => killEnemy(i, { vx: Math.cos(player.yaw) * BULLET.speed, vy: Math.sin(player.yaw) * BULLET.speed, head }) };
