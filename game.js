@@ -660,6 +660,7 @@ const panelLight = new THREE.DirectionalLight('#fff8ec', 1.25);
 panelLight.position.set(FX + FW / 2, WALL_H - 2.5, FY + FH / 2);
 panelLight.target.position.set(FX + FW / 2, 0, FY + FH / 2);
 panelLight.castShadow = true;
+panelLight.shadow.autoUpdate = false;  // render() asks for them: every frame, or every other one on low
 panelLight.shadow.mapSize.set(2048, 740);
 Object.assign(panelLight.shadow.camera, { left: -FW / 2, right: FW / 2, top: FH / 2, bottom: -FH / 2, near: 0.1, far: WALL_H });
 panelLight.shadow.normalBias = 0.6;
@@ -1246,6 +1247,7 @@ const PANEL_MAT = {
   red: new THREE.MeshBasicMaterial({ color: '#ff2a2a' }),
 };
 const LIGHT_PANELS = [];
+let lightPanels;  // all of them, as one instanced mesh
 {
   // Ceiling light panels on a grid across the floor.
   const [fx, fy, fw, fh] = MAP.floor;
@@ -1275,13 +1277,16 @@ const LIGHT_PANELS = [];
       gr.position.set(ax, WALL_H - 1.45, ay);
       scene.add(body, gr);
     }
-    const m = new THREE.Mesh(geo, PANEL_MAT.on);
-    m.rotation.x = Math.PI / 2;
-    m.position.set(x, WALL_H - 0.5, y);
-    scene.add(m);
     // Some panels are on dodgy ballasts (flicker later on); every fifth becomes an emergency light.
-    LIGHT_PANELS.push({ m, flicky: Math.random() < 0.18, emergency: n++ % 5 === 2, phase: Math.random() * 100 });
+    LIGHT_PANELS.push({ x, y, mat: PANEL_MAT.on, flicky: Math.random() < 0.18, emergency: n++ % 5 === 2, phase: Math.random() * 100 });
   }
+  geo.rotateX(Math.PI / 2);
+  lightPanels = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial(), LIGHT_PANELS.length);
+  LIGHT_PANELS.forEach((p, i) => {
+    lightPanels.setMatrixAt(i, new THREE.Matrix4().makeTranslation(p.x, WALL_H - 0.5, p.y));
+    lightPanels.setColorAt(i, PANEL_MAT.on.color);
+  });
+  scene.add(lightPanels);
 }
 
 // Monitors: screens show a desktop until shot, then go black and cracked.
@@ -1403,6 +1408,11 @@ function loadFurniture() {
         scene.add(inst);
       });
       scene.remove(f.standIns);
+      // Inside the modelled frame only the screens show, so skip the other faces of their box.
+      if (kind === 'monitor') for (const { mesh, faces } of MONITORS) {
+        mesh.geometry.groups = mesh.geometry.groups.filter((g) => faces.includes(g.materialIndex));
+        mesh.castShadow = false;
+      }
     } catch (err) {
       console.warn(`Furniture model ${kind} failed to load; keeping the box version.`, err);
     }
@@ -2130,7 +2140,7 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
 // A roof slab to keep the sun out. The light meets its top face, well clear of the ceiling line, so none leaks in there.
 const roof = rectBox({ x: FX - 2, y: FY - 2, w: FW + 4, h: FH + 4 }, WALL_H + 0.1, 5, new THREE.MeshLambertMaterial({ color: '#8a8a86', shadowSide: THREE.FrontSide }));
 {
-  const skip = new Set([street, camera, ceiling, ...TYPING.map((t) => t.m), ...LIGHT_PANELS.map((p) => p.m), ...MONITORS.map((m) => m.mesh)]);
+  const skip = new Set([street, camera, ceiling, ...TYPING.map((t) => t.m), lightPanels, ...MONITORS.map((m) => m.mesh)]);
   for (const f of Object.values(FURNITURE)) skip.add(f.standIns);
   for (const o of scene.children) {
     if (o !== street && o !== camera) o.traverse((c) => {
@@ -2139,24 +2149,44 @@ const roof = rectBox({ x: FX - 2, y: FY - 2, w: FW + 4, h: FH + 4 }, WALL_H + 0.
       c.castShadow = ![].concat(c.material).some((m) => m.transparent || m.isMeshBasicMaterial);
     });
   }
-  const groups = new Map();
+  scene.updateMatrixWorld(true);
+  mergeStatic(scene, skip);
+  mergeStatic(street, new Set([bus]));
+  street.traverse((o) => { o.renderOrder = 1; });  // drawn after the office, which hides most of it
+}
+// Merges everything under `root` that shares a material, except the objects in `skip` and their children.
+function mergeStatic(root, skip) {
+  const toRoot = root.matrixWorld.clone().invert(), groups = new Map(), taken = [];
+  const add = (material, geometry, o) => {
+    if (!groups.has(material)) groups.set(material, { geos: [], like: o });
+    groups.get(material).geos.push(geometry.applyMatrix4(o.matrixWorld).applyMatrix4(toRoot));
+  };
   const collect = (o) => {
     if (skip.has(o)) return;
-    if (o.isMesh && !o.isInstancedMesh && o.geometry.index && !Array.isArray(o.material) && !o.material.transparent) {
-      if (!groups.has(o.material)) groups.set(o.material, []);
-      groups.get(o.material).push(o);
+    const mats = [].concat(o.material || []);
+    if (o.isMesh && !o.isInstancedMesh && o.geometry.index && !mats.some((m) => m.transparent)) {
+      if (!Array.isArray(o.material)) add(o.material, o.geometry.clone(), o);
+      // One material per face: take the faces apart.
+      else for (const f of o.geometry.groups) {
+        const g = o.geometry.clone();
+        g.clearGroups();
+        g.setIndex([...o.geometry.index.array.slice(f.start, f.start + f.count)]);
+        add(mats[f.materialIndex], g, o);
+      }
+      taken.push(o);
     }
     o.children.forEach(collect);
   };
-  scene.updateMatrixWorld(true);
-  collect(scene);
-  for (const [material, list] of groups) {
-    if (list.length < 2) continue;
-    const merged = new THREE.Mesh(mergeGeometries(list.map((o) => o.geometry.clone().applyMatrix4(o.matrixWorld))), material);
-    merged.castShadow = list[0].castShadow;
-    merged.receiveShadow = true;
-    for (const o of list) o.removeFromParent();
-    scene.add(merged);
+  root.children.forEach(collect);
+  for (const o of taken) {
+    if (o.children.length) throw new Error('mergeStatic: a merged mesh has children');
+    o.removeFromParent();
+  }
+  for (const [material, { geos, like }] of groups) {
+    const merged = new THREE.Mesh(mergeGeometries(geos), material);
+    merged.castShadow = like.castShadow;
+    merged.receiveShadow = like.receiveShadow;
+    root.add(merged);
   }
 }
 
@@ -4134,30 +4164,42 @@ function updateMood(dt) {
   PANEL_MAT.red.color.set('#ff2a2a').multiplyScalar(0.35 + 0.65 * pulse);
   ceiling.material.color.copy(CEILING_DAY);
   if (emergency) ceiling.material.color.lerp(tmpC.set('#a86a66'), 0.2 + 0.25 * pulse);
-  for (const p of LIGHT_PANELS) {
+  LIGHT_PANELS.forEach((p, i) => {
     let mat = PANEL_MAT.on;
     if (emergency && p.emergency) mat = PANEL_MAT.red;
     else if (w >= 4 && p.flicky && state !== 'title') {
       const f = Math.sin(time * 23 + p.phase) * Math.sin(time * 7.3 + p.phase * 2) + Math.sin(time * 0.6 + p.phase) * 0.6;
       if (f < -0.35) mat = PANEL_MAT.off;
     }
-    if (p.m.material !== mat) p.m.material = mat;
-  }
+    if (p.mat === mat && mat !== PANEL_MAT.red) return;  // the red ones pulse
+    p.mat = mat;
+    lightPanels.setColorAt(i, mat.color);
+    lightPanels.instanceColor.needsUpdate = true;
+  });
 }
 
-let slowT = 0, frameAvg = 1 / 60;
+let slowT = 0, frameAvg = 1 / 60, resTrial = 0, resDone = false;
 function adaptResolution(dt) {
   if (dt > 0.25 || state !== 'play') { slowT = 0; return; }  // a hitch or a background tab, not a slow GPU
   frameAvg += (dt - frameAvg) * 0.05;
   slowT = frameAvg > 1 / 45 ? slowT + dt : 0;
-  if (slowT < 1.5 || resScale <= 0.6) return;
+  if (slowT < 2 || resDone) return;
   slowT = 0;
-  resScale = Math.max(0.6, resScale * 0.85);
+  if (resTrial && frameAvg > resTrial * 0.93) {  // the last step gained nothing, so it's the CPU: undo it and stop
+    resScale = Math.min(1, resScale / 0.85);
+    resDone = true;
+  } else if (resScale <= 0.6) return;
+  else {
+    resTrial = frameAvg;
+    resScale = Math.max(0.6, resScale * 0.85);
+  }
   applyResolution();
 }
 
 function render() {
   if (lightingStale) bakeLighting();
+  render.n = (render.n || 0) + 1;
+  if (!LOW || render.n % 2) panelLight.shadow.needsUpdate = true;
   syncScene();
   const nowT = performance.now() / 1000;
   updateMood(Math.min(0.25, nowT - (render.last || nowT)));
@@ -4170,8 +4212,9 @@ function render() {
   if (bus) bus.position.x = BUS_X0 + ((performance.now() / 1000) * 70) % (BUS_X1 - BUS_X0);
   renderer.render(scene, camera);
   drawPopups();
-  drawMinimap();
-  drawHUD();
+  // The map and the HUD's text needn't keep up with every frame.
+  if (nowT - (render.mapAt || 0) > 0.09 || debug) { render.mapAt = nowT; drawMinimap(); }
+  if (nowT - (render.hudAt || 0) > 0.045) { render.hudAt = nowT; drawHUD(); }
 }
 
 // ---------- Main loop (fixed timestep) ----------
