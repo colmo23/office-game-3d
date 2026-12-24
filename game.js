@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const W = MAP.width, H = MAP.height;
 
@@ -71,9 +72,16 @@ const GEO = {
   hpBar: new THREE.PlaneGeometry(24, 3),
 };
 const matCache = new Map();
-function lambert(color) {
-  if (!matCache.has(color)) matCache.set(color, new THREE.MeshLambertMaterial({ color }));
-  return matCache.get(color);
+// Everything indoors uses PBR materials, lit partly by a reflection map captured in the office (bakeLighting()).
+const ENV_LIGHT = 0.6;  // how strongly that map lights and reflects in them
+function standard(opts) {
+  return new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0, envMapIntensity: ENV_LIGHT, ...opts });
+}
+// Shared plain-coloured material. Lower `rough` for a sheen, `metal` for bare metal.
+function matte(color, rough = 0.85, metal = 0) {
+  const key = `${color}/${rough}/${metal}`;
+  if (!matCache.has(key)) matCache.set(key, standard({ color, roughness: rough, metalness: metal }));
+  return matCache.get(key);
 }
 function basic(color) {
   const key = 'b' + color;
@@ -81,11 +89,11 @@ function basic(color) {
   return matCache.get(key);
 }
 const MAT = {
-  tracer: new THREE.MeshBasicMaterial({ color: '#ffe28a' }),
-  memo: new THREE.MeshLambertMaterial({ color: '#ffffff', side: THREE.DoubleSide }),
-  eye: new THREE.MeshBasicMaterial({ color: '#ff4040' }),
+  tracer: new THREE.MeshBasicMaterial({ color: '#ffe28a', toneMapped: false }),
+  memo: standard({ color: '#ffffff', side: THREE.DoubleSide }),
+  eye: new THREE.MeshBasicMaterial({ color: '#ff4040', toneMapped: false }),
   hpBack: new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.5, depthTest: false }),
-  hpFill: new THREE.MeshBasicMaterial({ color: '#e04848', depthTest: false }),
+  hpFill: new THREE.MeshBasicMaterial({ color: '#e04848', toneMapped: false, depthTest: false }),
 };
 
 // Push a circle entity out of any overlapping rects (lets it slide along walls).
@@ -576,6 +584,10 @@ function clearWalk(ax, ay, bx, by) {
 const canvas = document.getElementById('game');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color('#b9cfe2');
 // Street lamp heads light up as night falls (see updateMood).
@@ -593,12 +605,31 @@ function fit() {
 addEventListener('resize', fit);
 fit();
 
-const hemi = new THREE.HemisphereLight('#f4f1ea', '#b3aea5', 1.5);
-const amb = new THREE.AmbientLight('#ffffff', 0.7);
+const [FX, FY, FW, FH] = MAP.floor;
+const hemi = new THREE.HemisphereLight('#f4f1ea', '#b3aea5', 0.55);
+const amb = new THREE.AmbientLight('#ffffff', 0.2);
 scene.add(hemi, amb);
-const sun = new THREE.DirectionalLight('#ffffff', 1.4);
-sun.position.set(-400, 900, -250);
-scene.add(sun);
+// Low sun through the north windows. Its shadows only cover the building and are drawn once, by bakeLighting(),
+// so it lays window-shaped patches of light over the desks; moving things are lit by it but cast no sun shadow.
+const sun = new THREE.DirectionalLight('#ffe9c8', 4);
+sun.target.position.set(FX + FW / 2, WALL_H / 2, FY + FH / 2);
+sun.position.copy(sun.target.position).add(new THREE.Vector3(-0.45, 0.5, -1).setLength(1100));
+sun.castShadow = true;
+sun.shadow.autoUpdate = false;
+sun.shadow.mapSize.set(4096, 1024);
+Object.assign(sun.shadow.camera, { left: -770, right: 770, top: 270, bottom: -270, near: 100, far: 2100 });
+sun.shadow.normalBias = 0.5;
+scene.add(sun, sun.target);
+// The ceiling panels, as one light shining straight down. It starts just below the ceiling, so only the
+// furniture and people under it cast shadows.
+const panelLight = new THREE.DirectionalLight('#fff8ec', 1.25);
+panelLight.position.set(FX + FW / 2, WALL_H - 2.5, FY + FH / 2);
+panelLight.target.position.set(FX + FW / 2, 0, FY + FH / 2);
+panelLight.castShadow = true;
+panelLight.shadow.mapSize.set(2048, 740);
+Object.assign(panelLight.shadow.camera, { left: -FW / 2, right: FW / 2, top: FH / 2, bottom: -FH / 2, near: 0.1, far: WALL_H });
+panelLight.shadow.normalBias = 0.6;
+scene.add(panelLight, panelLight.target);
 
 // Photo textures cropped from pics/ (see textures/), tiled with repeat wrapping.
 function loadTex(name) {
@@ -609,10 +640,10 @@ function loadTex(name) {
   return t;
 }
 // Material whose texture repeats every tileW x tileH map units across a face of faceW x faceH.
-function tiledMat(name, tileW, tileH, faceW, faceH, color = '#ffffff') {
+function tiledMat(name, tileW, tileH, faceW, faceH, color = '#ffffff', rough = 0.95) {
   const t = loadTex(name);
   t.repeat.set(faceW / tileW, faceH / tileH);
-  return new THREE.MeshLambertMaterial({ map: t, color });
+  return standard({ map: t, color, roughness: rough });
 }
 
 // The floor plan image is still used by the minimap.
@@ -621,14 +652,13 @@ plan.src = 'floor-plan.png';
 const PAVEMENT = '#a8a59e';
 
 // Floor: grey flecked carpet everywhere, oak-look planks in the kitchen (as in the photos).
-const [FX, FY, FW, FH] = MAP.floor;
 const floor = new THREE.Mesh(new THREE.PlaneGeometry(FW, FH), tiledMat('carpet.jpg', 30, 30, FW, FH, '#e4e4e4'));
 floor.rotation.x = -Math.PI / 2;
 floor.position.set(FX + FW / 2, 0, FY + FH / 2);
 scene.add(floor);
 {
   const k = { x: 767, y: 394, w: 229, h: 208 };
-  const wood = new THREE.Mesh(new THREE.PlaneGeometry(k.w, k.h), tiledMat('wood-floor.jpg', 60, 60, k.w, k.h, '#f4ede4'));
+  const wood = new THREE.Mesh(new THREE.PlaneGeometry(k.w, k.h), tiledMat('wood-floor.jpg', 60, 60, k.w, k.h, '#f4ede4', 0.45));
   wood.rotation.x = -Math.PI / 2;
   wood.position.set(k.x + k.w / 2, 0.08, k.y + k.h / 2);
   scene.add(wood);
@@ -1175,8 +1205,9 @@ const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(MAP.floor[2], MAP.floor[3
 ceiling.rotation.x = Math.PI / 2;
 ceiling.position.set(MAP.floor[0] + MAP.floor[2] / 2, WALL_H, MAP.floor[1] + MAP.floor[3] / 2);
 scene.add(ceiling);
+const PANEL_GLOW = 2.5;  // brighter than white, so tone mapping burns them out
 const PANEL_MAT = {
-  on: new THREE.MeshBasicMaterial({ color: '#fffbe8' }),
+  on: new THREE.MeshBasicMaterial({ color: new THREE.Color('#fffbe8').multiplyScalar(PANEL_GLOW) }),
   off: new THREE.MeshBasicMaterial({ color: '#7a786f' }),
   red: new THREE.MeshBasicMaterial({ color: '#ff2a2a' }),
 };
@@ -1190,7 +1221,7 @@ const LIGHT_PANELS = [];
   const frameMat = new THREE.MeshBasicMaterial({ color: '#c9c8c2' });
   const snap = (v, o) => o + Math.round((v - o) / CEIL_TILE) * CEIL_TILE + CEIL_TILE / 2;
   // AC cassettes: square white units with a grey grille, between some of the lights.
-  const acBody = new THREE.MeshLambertMaterial({ color: '#f1f1ee' });
+  const acBody = standard({ color: '#f1f1ee' });
   const acGrille = new THREE.MeshBasicMaterial({ color: '#9a9b98' });
   let n = 0;
   for (let gx = fx + 40; gx < fx + fw; gx += 80) for (let gy = fy + 32; gy < fy + fh; gy += 64) {
@@ -1219,12 +1250,12 @@ const LIGHT_PANELS = [];
   }
 }
 
-// Box with its footprint given as a map rect.
 // Monitors: screens show a desktop until shot, then go black and cracked.
 const MONITORS = [];
 // Hands of the colleague still typing away at his desk by the window (animated in render()).
 const TYPING = [];
 // His screen: the machine name on a dark login-style screen.
+const screenMaterial = (map) => standard({ color: '#050608', emissive: '#ffffff', emissiveMap: map, roughness: 0.15 });  // lit, under shiny glass
 const WORKER_SCREEN = (() => {
   const c = document.createElement('canvas');
   c.width = 256; c.height = 144;
@@ -1240,7 +1271,7 @@ const WORKER_SCREEN = (() => {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 8;
-  return new THREE.MeshBasicMaterial({ map: t, color: '#dfe6ee' });
+  return screenMaterial(t);
 })();
 function screenTexture(kind) {
   const c = document.createElement('canvas');
@@ -1271,9 +1302,9 @@ function screenTexture(kind) {
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
-const SCREEN_MATS = [0, 1, 2, 3].map((k) => new THREE.MeshBasicMaterial({ map: screenTexture(k), color: '#c9d2dc' }));
-const CRACKED_MATS = [0, 1, 2].map(() => new THREE.MeshBasicMaterial({ map: screenTexture('cracked') }));
-const MONITOR_BACK = new THREE.MeshLambertMaterial({ color: '#22252b' });
+const SCREEN_MATS = [0, 1, 2, 3].map((k) => screenMaterial(screenTexture(k)));
+const CRACKED_MATS = [0, 1, 2].map(() => screenMaterial(screenTexture('cracked')));
+const MONITOR_BACK = standard({ color: '#22252b' });
 function repairMonitor(m) {
   const mats = [0, 1, 2, 3, 4, 5].map(() => MONITOR_BACK);
   for (const f of m.faces) mats[f] = (m.faceOn && m.faceOn[f]) || m.on;
@@ -1287,11 +1318,57 @@ function breakMonitor(m) {
   m.broken = true;
 }
 
+// Box with its footprint given as a map rect.
+let buildInto = scene;  // furnish() points this at a group while it builds a stand-in
 function rectBox(r, y0, h, mat) {
   const m = new THREE.Mesh(new THREE.BoxGeometry(r.w, h, r.h), mat);
   m.position.set(r.x + r.w / 2, y0 + h / 2, r.y + r.h / 2);
-  scene.add(m);
+  buildInto.add(m);
   return m;
+}
+
+// Furniture modelled in Blender (tools/make_furniture.py), one .glb per kind. furnish() notes where each piece goes
+// and builds a stand-in out of boxes; when the model loads, every copy is drawn as instances and the stand-ins go.
+const FURNITURE = {};
+for (const k of ['task_chair', 'board_chair', 'canteen_chair', 'monitor', 'keyboard', 'bench_desk', 'office_desk', 'canteen_table', 'dracaena', 'palm']) {
+  FURNITURE[k] = { spots: [], standIns: new THREE.Group() };
+  scene.add(FURNITURE[k].standIns);
+}
+// `at` is { x, z } plus optional y, a (rotation about y) and sx/sy/sz (scale). build(g) makes the stand-in, either in
+// local coordinates in g (which is placed for it) or in map coordinates with rectBox.
+function furnish(kind, at, build) {
+  const o = new THREE.Group(), f = FURNITURE[kind];
+  o.position.set(at.x, at.y || 0, at.z);
+  o.rotation.y = at.a || 0;
+  o.scale.set(at.sx || 1, at.sy || 1, at.sz || 1);
+  o.updateMatrix();
+  f.spots.push(o.matrix.clone());
+  o.scale.setScalar(1);
+  f.standIns.add(o);
+  buildInto = f.standIns;
+  if (build) build(o);
+  buildInto = scene;
+}
+function loadFurniture() {
+  const loader = new GLTFLoader(), m4 = new THREE.Matrix4();
+  return Promise.all(Object.entries(FURNITURE).map(async ([kind, f]) => {
+    if (!f.spots.length) return;
+    try {
+      const gltf = await loader.loadAsync(`models/furniture/${kind}.glb`);
+      gltf.scene.updateMatrixWorld(true);
+      gltf.scene.traverse((o) => {
+        if (!o.isMesh) return;
+        o.material.envMapIntensity = ENV_LIGHT;
+        const inst = new THREE.InstancedMesh(o.geometry, o.material, f.spots.length);
+        f.spots.forEach((m, i) => inst.setMatrixAt(i, m4.multiplyMatrices(m, o.matrixWorld)));
+        inst.castShadow = inst.receiveShadow = true;
+        scene.add(inst);
+      });
+      scene.remove(f.standIns);
+    } catch (err) {
+      console.warn(`Furniture model ${kind} failed to load; keeping the box version.`, err);
+    }
+  }));
 }
 // Window runs along horizontal walls: index into MAP.walls plus the x span that is glazed.
 // `inside` is which side of the wall the room is on (+1 = larger y), for the roller blinds.
@@ -1317,18 +1394,18 @@ const DOOR_H = 44;
 const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
 {
   // Colours sampled from the photos in pics/.
-  const wallMat = lambert('#f1f2f3');
-  const black = lambert('#1d1e21');
-  const glassMat = new THREE.MeshBasicMaterial({ color: '#cfe6f5', transparent: true, opacity: 0.18, depthWrite: false });
+  const wallMat = matte('#f1f2f3');
+  const black = matte('#1d1e21', 0.45, 0.2);
+  const glassMat = standard({ color: '#cfe6f5', transparent: true, opacity: 0.2, depthWrite: false, roughness: 0.04, envMapIntensity: 2 });
   const frostMat = new THREE.MeshBasicMaterial({ color: '#eef3f3', transparent: true, opacity: 0.6, depthWrite: false });
-  const blindMat = lambert('#eceae4');
-  const oakMat = new THREE.MeshLambertMaterial({ map: loadTex('oak.jpg') });
+  const blindMat = matte('#eceae4');
+  const oakMat = standard({ map: loadTex('oak.jpg'), roughness: 0.55 });
   // Oak with the grain running along x (for table tops whose long side is east-west).
   const oakAcross = (() => {
     const t = loadTex('oak.jpg');
     t.center.set(0.5, 0.5);
     t.rotation = Math.PI / 2;
-    return new THREE.MeshLambertMaterial({ map: t });
+    return standard({ map: t });
   })();
 
   WALLS.forEach((r, i) => {
@@ -1371,11 +1448,11 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       const drop = win.wall === 0 ? 1.5 : (HEAD_H - SILL_H) * rand(0.25, 0.6);
       rectBox({ x: bx0, y: by, w: bx1 - bx0, h: 0.4 }, HEAD_H - drop, drop, blindMat);
       rectBox({ x: bx0, y: by - 0.3, w: bx1 - bx0, h: 1.4 }, HEAD_H - 1.5, 1.5, blindMat);  // roller cassette
-      rectBox({ x: bx0, y: by - 0.2, w: bx1 - bx0, h: 0.8 }, HEAD_H - drop - 0.8, 0.8, lambert('#c9c7c0'));  // bottom bar
+      rectBox({ x: bx0, y: by - 0.2, w: bx1 - bx0, h: 0.8 }, HEAD_H - drop - 0.8, 0.8, matte('#c9c7c0'));  // bottom bar
     }
   });
   // White skirting, as in every photo (not on the glass fronts).
-  const skirt = lambert('#f7f7f5');
+  const skirt = matte('#f7f7f5');
   for (const r of WALLS) if (!(r.y === 241 && r.w >= 60)) rectBox({ x: r.x - 0.5, y: r.y - 0.5, w: r.w + 1, h: r.h + 1 }, 0, 3, skirt);
 
   // Doors: black frames, a white lintel over the opening, and an oak leaf standing open.
@@ -1393,14 +1470,14 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     rectBox(R(ha, ha + 1.2, lb0, lb1), 0.3, DOOR_H - 0.6, oakMat);
     // Lever handle near the leading edge, both faces.
     const hb = d.into > 0 ? lb1 - 4 : lb0 + 1;
-    rectBox(R(ha - 0.8, ha + 2, hb, hb + 3), 21, 0.7, lambert('#b9bcc0'));
+    rectBox(R(ha - 0.8, ha + 2, hb, hb + 3), 21, 0.7, matte('#b9bcc0', 0.3, 0.8));
   }
 
-  const deskTop = lambert('#eef0f1');
-  const legMat = lambert('#232427');
-  const screenMat = lambert('#1b1c20');
-  const fabric = lambert('#d3d5d7');
-  const greyFrame = lambert('#a2a5a9');
+  const deskTop = matte('#eef0f1');
+  const legMat = matte('#232427');
+  const screenMat = matte('#1b1c20', 0.4, 0);
+  const fabric = matte('#d3d5d7');
+  const greyFrame = matte('#a2a5a9');
   for (const r of DESKS) {
     const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
     const board = pointInRects(cx, cy, [BOARD_ROOM, MEETING_ROOM]);
@@ -1419,40 +1496,58 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       for (const a of [6, len - 8]) for (const b of [4, wid - 6]) rectBox(L(a, a + 2, b, b + 2), 0, DESK_H - 2, oakMat);
       continue;
     }
-    rectBox(r, DESK_H - 1.5, 1.5, deskTop);
-    if (kitchen) {
+    // Where the desk's model goes: modelled wid x len, with its long side along x (tables) or z (benches).
+    const place = (mw, ml, longX) => ({ x: cx, z: cy, a: alongY === longX ? Math.PI / 2 : 0, sx: (longX ? len : wid) / mw, sz: (longX ? wid : len) / ml });
+    if (kitchen) furnish('canteen_table', place(120, 30, true), () => {
       // Long white canteen tables on grey A-frame legs.
+      rectBox(r, DESK_H - 1.5, 1.5, deskTop);
       for (const a of [2, len / 2 - 0.75, len - 3.5]) {
         for (const b of [1, wid - 2.5]) rectBox(L(a, a + 1.5, b, b + 1.5), 0, DESK_H - 1.5, greyFrame);
         rectBox(L(a, a + 1.5, 1, wid - 1), DESK_H - 3, 1.5, greyFrame);
       }
-      continue;
-    }
-    if (!cluster) {
+    });
+    if (kitchen) continue;
+    if (!cluster || len < 100) {
       // Single office desk: white top on black legs.
-      for (const a of [1, len - 2.5]) for (const b of [1, wid - 2.5]) rectBox(L(a, a + 1.5, b, b + 1.5), 0, DESK_H - 1.5, legMat);
-      continue;
-    }
-    // Back-to-back bench desks: grey fabric screen down the spine, black leg frames, black pedestals.
-    rectBox(L(1, len - 1, wid / 2 - 0.6, wid / 2 + 0.6), DESK_H, 8, fabric);
-    const nLeg = Math.max(1, Math.round((len - 6) / 40));
-    for (let k = 0; k <= nLeg; k++) {
-      const a = 3 + ((len - 6) * k) / nLeg;
-      for (const b of [2, wid - 3.5]) rectBox(L(a - 0.75, a + 0.75, b, b + 1.5), 0, DESK_H - 1.5, legMat);
-      rectBox(L(a - 0.75, a + 0.75, 2, wid - 2), DESK_H - 3, 1.5, legMat);
-      rectBox(L(a - 0.75, a + 0.75, 1, 4.5), 0, 1, legMat);
-      rectBox(L(a - 0.75, a + 0.75, wid - 4.5, wid - 1), 0, 1, legMat);
-    }
-    for (let t = 25; t < len - 10; t += 40) {
-      rectBox(L(t + 6, t + 14, wid / 2 - 11, wid / 2 - 2), 0, 12, legMat);
-      rectBox(L(t + 6, t + 14, wid / 2 + 2, wid / 2 + 11), 0, 12, legMat);
+      furnish('office_desk', place(60, 32, true), () => {
+        rectBox(r, DESK_H - 1.5, 1.5, deskTop);
+        for (const a of [1, len - 2.5]) for (const b of [1, wid - 2.5]) rectBox(L(a, a + 1.5, b, b + 1.5), 0, DESK_H - 1.5, legMat);
+      });
+      if (!cluster) continue;
+    } else {
+      // Back-to-back bench desks: grey fabric screen down the spine, black leg frames, black pedestals.
+      furnish('bench_desk', place(65, 165, false), () => {
+        rectBox(r, DESK_H - 1.5, 1.5, deskTop);
+        rectBox(L(1, len - 1, wid / 2 - 0.6, wid / 2 + 0.6), DESK_H, 8, fabric);
+        const nLeg = Math.max(1, Math.round((len - 6) / 40));
+        for (let k = 0; k <= nLeg; k++) {
+          const a = 3 + ((len - 6) * k) / nLeg;
+          for (const b of [2, wid - 3.5]) rectBox(L(a - 0.75, a + 0.75, b, b + 1.5), 0, DESK_H - 1.5, legMat);
+          rectBox(L(a - 0.75, a + 0.75, 2, wid - 2), DESK_H - 3, 1.5, legMat);
+          rectBox(L(a - 0.75, a + 0.75, 1, 4.5), 0, 1, legMat);
+          rectBox(L(a - 0.75, a + 0.75, wid - 4.5, wid - 1), 0, 1, legMat);
+        }
+        for (let t = 25; t < len - 10; t += 40) {
+          rectBox(L(t + 6, t + 14, wid / 2 - 11, wid / 2 - 2), 0, 12, legMat);
+          rectBox(L(t + 6, t + 14, wid / 2 + 2, wid / 2 + 11), 0, 12, legMat);
+        }
+      });
     }
     // Monitors along the spine; back-to-back screens, one on each broad face.
     for (let t = 25; t < len - 10; t += 40) {
       const mx = alongY ? cx : r.x + t, my = alongY ? r.y + t : cy;
       const mr = alongY ? { x: mx - 1, y: my - 8, w: 2, h: 16 } : { x: mx - 8, y: my - 1, w: 16, h: 2 };
-      const mesh = rectBox(mr, DESK_H + 1, 9, screenMat);
-      rectBox(alongY ? { x: mx - 2, y: my - 3, w: 4, h: 6 } : { x: mx - 3, y: my - 2, w: 6, h: 4 }, DESK_H, 1, legMat);
+      // The lit panels are a box of our own, so they can be broken; the model is the frame round it and the stand.
+      const pr = alongY ? { x: mx - 1.15, y: my - 7.6, w: 2.3, h: 15.2 } : { x: mx - 7.6, y: my - 1.15, w: 15.2, h: 2.3 };
+      const mesh = rectBox(pr, DESK_H + 1.6, 8.2, screenMat);
+      furnish('monitor', { x: mx, y: DESK_H, z: my, a: alongY ? 0 : Math.PI / 2 }, () => {
+        rectBox(alongY ? { x: mx - 2, y: my - 3, w: 4, h: 6 } : { x: mx - 3, y: my - 2, w: 6, h: 4 }, DESK_H, 1.6, legMat);
+      });
+      // A keyboard and mouse in front of each side (modelled for someone on the +x side).
+      for (const s of [0, 1]) {
+        const a = (alongY ? 0 : Math.PI / 2) + s * Math.PI + rand(-0.12, 0.12), off = wid / 2 - 9;
+        furnish('keyboard', { x: mx + (alongY ? (s ? -off : off) : 0), y: DESK_H, z: my + (alongY ? 0 : (s ? off : -off)), a });
+      }
       const on = SCREEN_MATS[MONITORS.length % SCREEN_MATS.length];
       const faces = alongY ? [0, 1] : [4, 5];
       MONITORS.push({ r: { x: mr.x - 1, y: mr.y - 1, w: mr.w + 2, h: mr.h + 2 }, mesh, faces, on, broken: false });
@@ -1469,9 +1564,9 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
 
   // Chairs (decoration only). Each faces local +x; `a` is the direction it faces in map space.
   const MAT_CHAIR = {
-    task: { seat: lambert('#d9dbdd'), back: lambert('#c4c7ca'), base: lambert('#efefed') },     // open plan
-    board: { seat: lambert('#e6e3dc'), back: lambert('#1f2023'), base: lambert('#c3c6ca') },    // board room
-    canteen: { seat: lambert('#b5b8bb'), back: lambert('#b5b8bb'), base: lambert('#9fa2a6') },  // kitchen
+    task: { seat: matte('#d9dbdd'), back: matte('#c4c7ca'), base: matte('#efefed') },     // open plan
+    board: { seat: matte('#e6e3dc'), back: matte('#1f2023'), base: matte('#c3c6ca', 0.25, 0.9) },    // board room
+    canteen: { seat: matte('#b5b8bb'), back: matte('#b5b8bb'), base: matte('#9fa2a6') },  // kitchen
   };
   const star = (g, mat, n, len) => {
     for (let i = 0; i < n; i++) {
@@ -1480,8 +1575,8 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       s.rotation.y = -a;
     }
   };
-  const chair = (kind, x, z, a) => {
-    const m = MAT_CHAIR[kind], g = new THREE.Group();
+  const chair = (kind, x, z, a) => furnish(`${kind}_chair`, { x, z, a: -a + rand(-0.25, 0.25) }, (g) => {
+    const m = MAT_CHAIR[kind];
     if (kind === 'canteen') {
       // Moulded shell on four thin legs.
       part(GEO.box, m.seat, 9, 1.4, 9, 0, 10, 0, g);
@@ -1494,10 +1589,7 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       part(GEO.box, m.base, 1.2, 9, 1.2, 0, 5, 0, g);
       star(g, m.base, kind === 'task' ? 5 : 4, kind === 'task' ? 9 : 10);
     }
-    g.position.set(x, 0, z);
-    g.rotation.y = -a + rand(-0.25, 0.25);
-    scene.add(g);
-  };
+  });
   for (const r of DESKS) {
     const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
     if (pointInRects(cx, cy, [BOARD_ROOM, MEETING_ROOM])) {
@@ -1529,11 +1621,11 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
   {
     chair('task', workerSeat.x, workerSeat.y, Math.PI);
     const g = new THREE.Group();
-    const shirt = lambert('#2f62b0'), pants = lambert('#2b2f3a'), skin = lambert('#e2b79c'), grey = lambert('#b4b5b2');
+    const shirt = matte('#2f62b0'), pants = matte('#2b2f3a'), skin = matte('#e2b79c'), grey = matte('#b4b5b2');
     for (const s of [-1, 1]) {
       part(GEO.box, pants, 11, 5, 4.6, 3.5, 13, s * 2.8, g);         // thigh
       part(GEO.box, pants, 4.6, 12, 4.6, 8.5, 6.5, s * 2.8, g);      // shin
-      part(GEO.box, lambert('#1b1b1b'), 7, 2, 5, 10, 1, s * 2.8, g);  // shoe
+      part(GEO.box, matte('#1b1b1b'), 7, 2, 5, 10, 1, s * 2.8, g);  // shoe
       part(GEO.box, shirt, 4.2, 6, 4.2, -0.5, 26, s * 9.6, g);       // short sleeve
       part(GEO.box, skin, 3.6, 7, 3.6, -0.5, 20, s * 9.6, g);        // upper arm
       part(GEO.box, skin, 13, 3, 3.6, 5.5, 17.4, s * 7.6, g).rotation.y = s * 0.18;  // forearm to the keyboard
@@ -1547,22 +1639,18 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     g.add(head);
     part(GEO.box, skin, 3, 2.5, 3, -0.5, 0, 0, head);  // neck
     part(GEO.box, skin, 10, 10, 9, 0.5, 6, 0, head);
-    part(GEO.box, lambert('#2a2420'), 0.6, 1.4, 1.6, 5.6, 7, -2.2, head);
-    part(GEO.box, lambert('#2a2420'), 0.6, 1.4, 1.6, 5.6, 7, 2.2, head);
+    part(GEO.box, matte('#2a2420'), 0.6, 1.4, 1.6, 5.6, 7, -2.2, head);
+    part(GEO.box, matte('#2a2420'), 0.6, 1.4, 1.6, 5.6, 7, 2.2, head);
     part(GEO.box, grey, 10.6, 2, 9.6, 0.2, 11.6, 0, head);  // grey hair: top, back and sides
     part(GEO.box, grey, 2, 7, 9.6, -4.8, 8, 0, head);
     for (const s of [-1, 1]) part(GEO.box, grey, 5, 4, 0.8, -1.5, 9, s * 4.8, head);
     g.position.set(workerSeat.x, 0, workerSeat.y);
     g.rotation.y = Math.PI;  // facing west, at the screen
     scene.add(g);
-    // Keyboard and mouse in front of him.
-    const deskEast = workerDesk.x + workerDesk.w;
-    rectBox({ x: deskEast - 10, y: workerSeat.y - 7, w: 5, h: 14 }, DESK_H, 0.8, lambert('#2a2b2f'));
-    rectBox({ x: deskEast - 9, y: workerSeat.y - 12, w: 3, h: 2 }, DESK_H, 0.9, lambert('#2a2b2f'));
   }
 
   // Tall plants: dracaena in a blue pot (open plan) or a palm in a black pot (board room).
-  const leafMats = ['#3f7a35', '#4f8f3c', '#356b2c', '#5d9a45'].map(lambert);
+  const leafMats = ['#3f7a35', '#4f8f3c', '#356b2c', '#5d9a45'].map((c) => matte(c, 0.6));
   const LEAF_GEO = new THREE.BoxGeometry(1.4, 0.25, 1);
   LEAF_GEO.translate(0, 0, 0.5);
   const tuft = (g, x, y, z, n, len) => {
@@ -1574,25 +1662,21 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       g.add(leaf);
     }
   };
-  const plant = (cx, cz, size, potColor, palm) => {
-    const g = new THREE.Group();
-    const pot = new THREE.Mesh(new THREE.CylinderGeometry(size * 0.5, size * 0.36, 11, 16), lambert(potColor));
+  const plant = (cx, cz, size, potColor, palm) => furnish(palm ? 'palm' : 'dracaena', { x: cx, z: cz, a: rand(0, 6.28) }, (g) => {
+    const pot = new THREE.Mesh(new THREE.CylinderGeometry(size * 0.5, size * 0.36, 11, 16), matte(potColor));
     pot.position.y = 5.5;
     g.add(pot);
-    part(new THREE.CircleGeometry(size * 0.46, 16), lambert('#2e241b'), 1, 1, 1, 0, 10.6, 0, g).rotation.x = -Math.PI / 2;
-    const trunk = lambert('#6b5a45');
+    part(new THREE.CircleGeometry(size * 0.46, 16), matte('#2e241b'), 1, 1, 1, 0, 10.6, 0, g).rotation.x = -Math.PI / 2;
+    const trunk = matte('#6b5a45');
     for (const [dx, dz, h] of palm ? [[0, 0, 14], [1.5, 1, 20], [-1.5, 0.5, 26]] : [[0, 0, 30], [1.2, 0.8, 22]]) {
       part(GEO.box, trunk, 0.9, h, 0.9, dx, 11 + h / 2, dz, g);
       tuft(g, dx, 11 + h, dz, palm ? 9 : 14, palm ? 16 : 10);
     }
-    g.position.set(cx, 0, cz);
-    g.rotation.y = rand(0, 6.28);
-    scene.add(g);
-  };
-  const beige = lambert('#ddd6c8');
-  const red = lambert('#c4231c');
-  const chrome = lambert('#c3c6ca');
-  const white = lambert('#f2f2ef');
+  });
+  const beige = matte('#ddd6c8');
+  const red = matte('#c4231c', 0.3, 0);
+  const chrome = matte('#c3c6ca', 0.25, 0.9);
+  const white = matte('#f2f2ef', 0.4, 0);
 
   // Props: plants, water cooler, printer + shredder, metal cupboards, phone pods.
   for (const p of PROPS) {
@@ -1600,51 +1684,51 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     if (p.kind === 'plant') {
       plant(cx, cz, p.w, '#1f3d6e', false);
     } else if (p.kind === 'cooler') {
-      rectBox(p, 0, 16, lambert('#e8e8e6'));
-      const bottle = new THREE.Mesh(new THREE.CylinderGeometry(4, 4, 11, 12), new THREE.MeshLambertMaterial({ color: '#7fb8e6', transparent: true, opacity: 0.7 }));
+      rectBox(p, 0, 16, matte('#e8e8e6'));
+      const bottle = new THREE.Mesh(new THREE.CylinderGeometry(4, 4, 11, 12), standard({ color: '#7fb8e6', transparent: true, opacity: 0.7 }));
       bottle.position.set(cx, 21.5, cz);
       scene.add(bottle);
-      part(GEO.box, lambert('#3a6fb0'), 1, 1.5, 1.5, p.x + p.w + 0.3, 12, cz - 2, scene);
-      part(GEO.box, lambert('#c43a3a'), 1, 1.5, 1.5, p.x + p.w + 0.3, 12, cz + 2, scene);
+      part(GEO.box, matte('#3a6fb0'), 1, 1.5, 1.5, p.x + p.w + 0.3, 12, cz - 2, scene);
+      part(GEO.box, matte('#c43a3a'), 1, 1.5, 1.5, p.x + p.w + 0.3, 12, cz + 2, scene);
     } else if (p.kind === 'printer') {
       // White lockable cupboard with an HP colour laser on top and paper beside it; shredder to the left.
       rectBox(p, 0, 12, white);
-      rectBox({ x: cx - 0.3, y: p.y - 0.3, w: 0.6, h: 0.4 }, 1, 10, lambert('#c9c9c6'));
+      rectBox({ x: cx - 0.3, y: p.y - 0.3, w: 0.6, h: 0.4 }, 1, 10, matte('#c9c9c6'));
       rectBox({ x: p.x + 3, y: p.y + 1.5, w: 17, h: p.h - 3 }, 12, 6, white);
-      rectBox({ x: p.x + 3.5, y: p.y + 2, w: 16, h: p.h - 4 }, 18, 1, lambert('#3b3d42'));
-      rectBox({ x: p.x + 5, y: p.y + 1, w: 5, h: 2 }, 17, 1.5, lambert('#2a2c30'));          // touch panel
-      rectBox({ x: p.x + 22, y: p.y + 3, w: 8, h: 10 }, 12, 3, lambert('#e9eef4'));         // ream of paper
-      rectBox({ x: p.x + 22, y: p.y + 3, w: 8, h: 10 }, 13.5, 0.6, lambert('#3d8fd0'));
-      part(GEO.box, lambert('#3fd36b'), 1.5, 0.5, 1, p.x + 18, 17.2, p.y + 1, scene);
+      rectBox({ x: p.x + 3.5, y: p.y + 2, w: 16, h: p.h - 4 }, 18, 1, matte('#3b3d42'));
+      rectBox({ x: p.x + 5, y: p.y + 1, w: 5, h: 2 }, 17, 1.5, matte('#2a2c30'));          // touch panel
+      rectBox({ x: p.x + 22, y: p.y + 3, w: 8, h: 10 }, 12, 3, matte('#e9eef4'));         // ream of paper
+      rectBox({ x: p.x + 22, y: p.y + 3, w: 8, h: 10 }, 13.5, 0.6, matte('#3d8fd0'));
+      part(GEO.box, matte('#3fd36b'), 1.5, 0.5, 1, p.x + 18, 17.2, p.y + 1, scene);
       rectBox({ x: p.x - 12, y: p.y + 1, w: 11, h: 12 }, 0, 15, black);                    // shredder
-      rectBox({ x: p.x - 9, y: p.y + 0.6, w: 5, h: 0.4 }, 2, 9, lambert('#3a3c40'));
+      rectBox({ x: p.x - 9, y: p.y + 0.6, w: 5, h: 0.4 }, 2, 9, matte('#3a3c40'));
     } else if (p.kind === 'cabinet') {
       // Grey steel two-door cupboard.
       const h = PROP_H.cabinet, alongX = p.w > p.h;
-      rectBox(p, 0, h, lambert('#a9aaa6'));
+      rectBox(p, 0, h, matte('#a9aaa6', 0.5, 0.3));
       const seam = alongX ? { x: cx - 0.2, y: p.y - 0.2, w: 0.4, h: 0.3 } : { x: p.x - 0.2, y: cz - 0.2, w: 0.3, h: 0.4 };
-      rectBox(seam, 1, h - 2, lambert('#6e706d'));
+      rectBox(seam, 1, h - 2, matte('#6e706d'));
       const lock = alongX ? { x: cx + 1, y: p.y - 0.6, w: 1.4, h: 0.6 } : { x: p.x - 0.6, y: cz + 1, w: 0.6, h: 1.4 };
       rectBox(lock, h * 0.6, 2, black);
     } else if (p.kind === 'coffeebar') {
       // White side table on thin grey legs, two black bean-to-cup machines, round grey bin underneath,
       // and a yellow wet-floor sign folded beside it.
-      const grey = lambert('#8f9296');
+      const grey = matte('#8f9296');
       rectBox(p, 15.5, 1.2, white);
       for (const x of [p.x + 0.5, p.x + p.w - 1.5]) for (const y of [p.y + 0.5, p.y + p.h - 1.5]) rectBox({ x, y, w: 1, h: 1 }, 0, 15.5, grey);
       rectBox({ x: p.x + 1, y: p.y + 1, w: 11, h: 9 }, 16.7, 13, black);
       rectBox({ x: p.x + 2.5, y: p.y + 10, w: 4, h: 0.15 }, 25, 3, new THREE.MeshBasicMaterial({ color: '#7fc4e8' }));  // touch screen
-      rectBox({ x: p.x + 3, y: p.y + 7, w: 6, h: 4 }, 16.7, 0.8, lambert('#3a3c40'));     // drip tray
-      rectBox({ x: p.x + 5, y: p.y + 8, w: 2, h: 2 }, 18, 1.8, lambert('#f4f4f2'));       // cup
+      rectBox({ x: p.x + 3, y: p.y + 7, w: 6, h: 4 }, 16.7, 0.8, matte('#3a3c40'));     // drip tray
+      rectBox({ x: p.x + 5, y: p.y + 8, w: 2, h: 2 }, 18, 1.8, matte('#f4f4f2', 0.4, 0));       // cup
       rectBox({ x: p.x + 13.5, y: p.y + 1.5, w: 9, h: 8.5 }, 16.7, 12, black);
       rectBox({ x: p.x + 17.5, y: p.y + 10, w: 1, h: 0.15 }, 25.5, 1, new THREE.MeshBasicMaterial({ color: '#3f8cff' }));
       const bin = new THREE.Mesh(new THREE.CylinderGeometry(4, 3.6, 10, 18), grey);
       bin.position.set(p.x + 8, 5, cz + 0.5);
-      const lid = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 0.6, 18), lambert('#a6a9ad'));
+      const lid = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 0.6, 18), matte('#a6a9ad'));
       lid.position.set(p.x + 8, 10.3, cz + 0.5);
       scene.add(bin, lid);
       const sign = new THREE.Group();
-      const yellow = lambert('#e8c21e');
+      const yellow = matte('#e8c21e');
       part(GEO.box, yellow, 4, 12, 0.3, 0, 6, -1.2, sign).rotation.x = 0.18;
       part(GEO.box, yellow, 4, 12, 0.3, 0, 6, 1.2, sign).rotation.x = -0.18;
       sign.position.set(p.x + 23, 0, cz + 1);
@@ -1743,13 +1827,13 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
 
   // Oak double fire doors out to the lifts and toilets, on the core's north face, in a black frame.
   const CORE_Y = 388, DOOR_X = 520, DOOR_W = 40, LIFT_DOOR_H = 42;
-  const steel = lambert('#b8bcc2');
+  const steel = matte('#b8bcc2');
   rectBox({ x: DOOR_X - DOOR_W / 2 - 2, y: CORE_Y - 1.2, w: DOOR_W + 4, h: 1.2 }, 0, LIFT_DOOR_H + 2, black);
   for (const side of [-1, 1]) {
     const cx = DOOR_X + side * (DOOR_W / 4 + 0.25);
     rectBox({ x: cx - DOOR_W / 4 + 0.25, y: CORE_Y - 1.8, w: DOOR_W / 2 - 1, h: 0.6 }, 0, LIFT_DOOR_H, oakMat);
     // Tall vision panel and push bar on each leaf.
-    rectBox({ x: cx - 1.5, y: CORE_Y - 2, w: 3, h: 0.3 }, 14, 22, lambert('#2a3036'));
+    rectBox({ x: cx - 1.5, y: CORE_Y - 2, w: 3, h: 0.3 }, 14, 22, matte('#2a3036'));
     rectBox({ x: cx - DOOR_W / 4 + 2, y: CORE_Y - 2.8, w: DOOR_W / 2 - 5, h: 0.8 }, 18, 1, steel);
   }
 
@@ -1804,14 +1888,14 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     for (const s of [-1, 1]) part(GEO.box, black, 0.8, 40, 0.8, s * 8, 20, 0, easel).rotation.z = s * 0.06;
     part(GEO.box, black, 0.8, 34, 0.8, 0, 17, -6, easel).rotation.x = -0.18;
     part(GEO.box, black, 20, 26, 1, 0, 30, 0.6, easel);
-    part(GEO.box, lambert('#fbfbf9'), 18.6, 24.6, 0.4, 0, 30, 1.2, easel);
-    part(GEO.box, lambert('#e64b4b'), 4, 2, 0.2, -5, 39, 1.5, easel);
+    part(GEO.box, matte('#fbfbf9'), 18.6, 24.6, 0.4, 0, 30, 1.2, easel);
+    part(GEO.box, matte('#e64b4b'), 4, 2, 0.2, -5, 39, 1.5, easel);
     easel.position.set(98, 0, 585);
     easel.rotation.y = Math.PI * 0.85;
     scene.add(easel);
     rectBox({ x: 150, y: 590, w: 70, h: 10 }, 0, 15, oakAcross);
-    rectBox({ x: 186, y: 589.6, w: 0.4, h: 0.4 }, 1, 13, lambert('#b99b74'));
-    const jar = new THREE.Mesh(new THREE.CylinderGeometry(2, 2, 4, 10), new THREE.MeshLambertMaterial({ color: '#cfe0e8', transparent: true, opacity: 0.6 }));
+    rectBox({ x: 186, y: 589.6, w: 0.4, h: 0.4 }, 1, 13, matte('#b99b74'));
+    const jar = new THREE.Mesh(new THREE.CylinderGeometry(2, 2, 4, 10), standard({ color: '#cfe0e8', transparent: true, opacity: 0.6 }));
     jar.position.set(165, 17, 595);
     scene.add(jar);
     const stand = new THREE.Group();
@@ -1824,7 +1908,7 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     }
     stand.position.set(280, 0, 592);
     scene.add(stand);
-    const shade = lambert('#ecebe7');
+    const shade = matte('#ecebe7');
     const bulb = new THREE.MeshBasicMaterial({ color: '#fff6dc' });
     for (const x of [150, 205]) {
       part(GEO.box, black, 0.3, 14, 0.3, x, WALL_H - 7, 509, scene);
@@ -1842,9 +1926,9 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
   // Kitchen: navy units with brass bar handles and a white worktop, wall cabinets above, a tall dark
   // steel fridge at the end of the run, sink, coffee machine and water dispenser on the worktop.
   {
-    const unitMat = lambert('#232c3d');
-    const topMat = lambert('#ebe9e3');
-    const brass = lambert('#c7a259');
+    const unitMat = matte('#232c3d', 0.45, 0);
+    const topMat = matte('#ebe9e3', 0.3, 0);
+    const brass = matte('#c7a259', 0.3, 0.8);
     for (const r of UNITS) {
       rectBox(r, 0, 17, unitMat);
       rectBox({ x: r.x - 0.5, y: r.y - 0.5, w: r.w + 1, h: r.h + 1 }, 17, 1.5, topMat);
@@ -1861,7 +1945,7 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       const back = alongY
         ? { x: wallHigh ? r.x + r.w - 0.6 : r.x, y: r.y, w: 0.6, h: r.h }
         : { x: r.x, y: wallHigh ? r.y + r.h - 0.6 : r.y, w: r.w, h: 0.6 };
-      rectBox(back, 18.5, 17.5, lambert('#e3e0d8'));
+      rectBox(back, 18.5, 17.5, matte('#e3e0d8'));
       // Door seams and brass handles every cabinet width, on the face toward the room.
       const len = alongY ? r.h : r.w;
       for (let t = 10; t < len; t += 20) {
@@ -1876,22 +1960,22 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
         const seam = alongY
           ? { x: wallHigh ? r.x - 0.2 : r.x + r.w, y: r.y + t + 9.8, w: 0.2, h: 0.4 }
           : { x: r.x + t + 9.8, y: wallHigh ? r.y - 0.2 : r.y + r.h, w: 0.4, h: 0.2 };
-        rectBox(seam, 0.5, 16, lambert('#141a25'));
+        rectBox(seam, 0.5, 16, matte('#141a25'));
       }
     }
     // Fridge-freezer at the south end of the west run.
-    const steelDark = lambert('#45484d');
+    const steelDark = matte('#45484d', 0.35, 0.6);
     rectBox({ x: 754, y: 566, w: 14, h: 34 }, 0, 52, steelDark);
-    rectBox({ x: 768, y: 582.8, w: 0.3, h: 0.4 }, 1, 50, lambert('#202226'));
-    for (const y of [580, 585.2]) rectBox({ x: 768, y, w: 0.8, h: 0.8 }, 20, 16, lambert('#9a9da2'));
-    rectBox({ x: 768, y: 570, w: 0.4, h: 8 }, 26, 10, lambert('#2b2d31'));  // water dispenser recess
+    rectBox({ x: 768, y: 582.8, w: 0.3, h: 0.4 }, 1, 50, matte('#202226'));
+    for (const y of [580, 585.2]) rectBox({ x: 768, y, w: 0.8, h: 0.8 }, 20, 16, matte('#9a9da2', 0.35, 0.8));
+    rectBox({ x: 768, y: 570, w: 0.4, h: 8 }, 26, 10, matte('#2b2d31'));  // water dispenser recess
     // Sink and tap on the west run.
-    rectBox({ x: 756, y: 440, w: 8, h: 20 }, 18.55, 0.2, lambert('#b9bcc0'));
-    rectBox({ x: 755, y: 449, w: 1, h: 1 }, 18.5, 8, lambert('#c8cbcf'));
-    rectBox({ x: 755, y: 449, w: 4, h: 1 }, 25.5, 1, lambert('#c8cbcf'));
+    rectBox({ x: 756, y: 440, w: 8, h: 20 }, 18.55, 0.2, matte('#b9bcc0', 0.3, 0.8));
+    rectBox({ x: 755, y: 449, w: 1, h: 1 }, 18.5, 8, matte('#c8cbcf', 0.2, 0.9));
+    rectBox({ x: 755, y: 449, w: 4, h: 1 }, 25.5, 1, matte('#c8cbcf', 0.2, 0.9));
     // Hot water dispenser (white with a blue glow) by the corner.
-    rectBox({ x: 769, y: 395, w: 7, h: 7 }, 18.5, 11, lambert('#f4f4f2'));
-    rectBox({ x: 770, y: 401.9, w: 5, h: 0.3 }, 25, 3, lambert('#2a6fb5'));
+    rectBox({ x: 769, y: 395, w: 7, h: 7 }, 18.5, 11, matte('#f4f4f2', 0.4, 0));
+    rectBox({ x: 770, y: 401.9, w: 5, h: 0.3 }, 25, 3, matte('#2a6fb5'));
     // TV on a moss-wall panel on the east wall, facing the tables.
     const mossTex = (() => {
       const c = document.createElement('canvas');
@@ -1906,8 +1990,8 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       t.colorSpace = THREE.SRGBColorSpace;
       return t;
     })();
-    const moss = new THREE.Mesh(new THREE.BoxGeometry(1.5, 32, 72), lambert('#ffffff'));
-    moss.material = new THREE.MeshLambertMaterial({ map: mossTex });
+    const moss = new THREE.Mesh(new THREE.BoxGeometry(1.5, 32, 72), matte('#ffffff'));
+    moss.material = standard({ map: mossTex });
     moss.position.set(995.2, 38, 500);
     scene.add(moss);
     rectBox({ x: 993.2, y: 478, w: 1.2, h: 44 }, 30, 25, black);
@@ -1924,22 +2008,22 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       return m;
     };
     const TOP = 18.5;
-    const navy = lambert('#1f2b4a');
-    const steel = lambert('#b9bcc0');
+    const navy = matte('#1f2b4a');
+    const steel = matte('#b9bcc0', 0.3, 0.8);
     // Tall housing unit at the end of the north run with a built-in black combi oven.
     rectBox({ x: 868, y: 394, w: 17, h: 13.5 }, 0, 52, unitMat);
-    rectBox({ x: 869.5, y: 407.5, w: 14, h: 0.3 }, 22, 11, lambert('#0d0e11'));      // oven glass
-    rectBox({ x: 869.5, y: 407.5, w: 14, h: 0.35 }, 31.5, 1.5, lambert('#2b2d31')); // control strip
+    rectBox({ x: 869.5, y: 407.5, w: 14, h: 0.3 }, 22, 11, matte('#0d0e11', 0.1, 0));      // oven glass
+    rectBox({ x: 869.5, y: 407.5, w: 14, h: 0.35 }, 31.5, 1.5, matte('#2b2d31')); // control strip
     rectBox({ x: 870, y: 407.6, w: 13, h: 0.4 }, 29.5, 0.6, steel);                  // oven handle
     for (const [y0, h] of [[1, 20], [34, 17]]) {
-      rectBox({ x: 868.5, y: 407.5, w: 16, h: 0.15 }, y0 + h, 0.3, lambert('#141a25')); // door seam
+      rectBox({ x: 868.5, y: 407.5, w: 16, h: 0.15 }, y0 + h, 0.3, matte('#141a25')); // door seam
       rectBox({ x: 870, y: 407.5, w: 0.8, h: 0.6 }, y0 + h / 2 - 3, 6, brass);          // brass bar
     }
     // Drawer stack: four drawers with horizontal brass bars, next to the tall unit.
     rectBox({ x: 847, y: 406, w: 19.6, h: 0.8 }, 0.5, 16.3, unitMat);
     for (let i = 0; i < 4; i++) {
       const y0 = 0.5 + i * 4.1;
-      if (i) rectBox({ x: 847, y: 406.8, w: 19.6, h: 0.1 }, y0 - 0.15, 0.3, lambert('#141a25'));
+      if (i) rectBox({ x: 847, y: 406.8, w: 19.6, h: 0.1 }, y0 - 0.15, 0.3, matte('#141a25'));
       rectBox({ x: 852.5, y: 406.8, w: 8.5, h: 0.6 }, y0 + 2.6, 0.7, brass);
     }
     // Worktop clutter: navy kettle and canisters with brass lids, glass jar, kitchen roll, wooden bowl.
@@ -1951,22 +2035,22 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       cyl(1.7, h, x, TOP, 399.5, navy);
       cyl(1.75, 0.6, x, TOP + h, 399.5, brass);
     });
-    cyl(1.3, 3.6, 792, TOP, 400, new THREE.MeshLambertMaterial({ color: '#d8e6ec', transparent: true, opacity: 0.55 }));
-    cyl(1.6, 5.5, 784, TOP, 399.5, lambert('#f6f5f0'));                               // kitchen roll
+    cyl(1.3, 3.6, 792, TOP, 400, standard({ color: '#d8e6ec', transparent: true, opacity: 0.55 }));
+    cyl(1.6, 5.5, 784, TOP, 399.5, matte('#f6f5f0'));                               // kitchen roll
     cyl(0.4, 6.5, 784, TOP, 399.5, steel, 6);
-    cyl(2.6, 1.8, 830, TOP, 401, lambert('#a87a4a'), 18);                             // wooden bowl
+    cyl(2.6, 1.8, 830, TOP, 401, matte('#a87a4a'), 18);                             // wooden bowl
     // West run, as in the photo: countertop dishwasher by the corner, then the sink with a drainer,
     // washing-up liquid, brush, glasses, a yellow cloth and a grey mug.
-    rectBox({ x: 755.5, y: 410, w: 11, h: 16 }, TOP, 11, lambert('#f4f4f2'));
-    rectBox({ x: 756, y: 426, w: 6, h: 0.2 }, TOP + 2, 5, lambert('#9a9b98'));           // side grille
-    rectBox({ x: 766.5, y: 412, w: 0.2, h: 5 }, TOP + 8, 1.2, lambert('#3a3c40'));
+    rectBox({ x: 755.5, y: 410, w: 11, h: 16 }, TOP, 11, matte('#f4f4f2', 0.4, 0));
+    rectBox({ x: 756, y: 426, w: 6, h: 0.2 }, TOP + 2, 5, matte('#9a9b98'));           // side grille
+    rectBox({ x: 766.5, y: 412, w: 0.2, h: 5 }, TOP + 8, 1.2, matte('#3a3c40'));
     rectBox({ x: 756, y: 430, w: 8, h: 9 }, TOP + 0.05, 0.25, steel);                     // drainer
-    for (const [y, c] of [[432, '#57b5a8'], [434, '#d9c24a']]) cyl(0.75, 2.6, 758, TOP + 0.3, y, new THREE.MeshLambertMaterial({ color: c, transparent: true, opacity: 0.7 }), 10);
+    for (const [y, c] of [[432, '#57b5a8'], [434, '#d9c24a']]) cyl(0.75, 2.6, 758, TOP + 0.3, y, standard({ color: c, transparent: true, opacity: 0.7 }), 10);
     rectBox({ x: 760, y: 435, w: 0.6, h: 4 }, TOP + 0.3, 0.6, black);                    // dish brush
-    cyl(1, 4.5, 758, TOP, 470, lambert('#2f8a3a'));                                       // washing-up liquid
-    cyl(0.5, 1.2, 758, TOP + 4.5, 470, lambert('#c43a3a'), 8);
-    rectBox({ x: 759, y: 462, w: 4.5, h: 4 }, TOP, 0.25, lambert('#f2d13a'));             // cloth
-    cyl(1.3, 2, 762, TOP, 478, lambert('#55585d'));                                       // mug
+    cyl(1, 4.5, 758, TOP, 470, matte('#2f8a3a'));                                       // washing-up liquid
+    cyl(0.5, 1.2, 758, TOP + 4.5, 470, matte('#c43a3a'), 8);
+    rectBox({ x: 759, y: 462, w: 4.5, h: 4 }, TOP, 0.25, matte('#f2d13a'));             // cloth
+    cyl(1.3, 2, 762, TOP, 478, matte('#55585d'));                                       // mug
     // Wall clock over the coffee station, thermostat beside the door, smoke detector on the ceiling.
     const clockTex = (() => {
       const c = document.createElement('canvas');
@@ -1981,15 +2065,15 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
       t.colorSpace = THREE.SRGBColorSpace;
       return t;
     })();
-    const rim = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 0.8, 24), lambert('#8a8d91'));
+    const rim = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 0.8, 24), matte('#8a8d91'));
     rim.rotation.x = Math.PI / 2;
     rim.position.set(890, 47, 394.4);
-    const face = new THREE.Mesh(new THREE.CircleGeometry(3.7, 24), new THREE.MeshLambertMaterial({ map: clockTex }));
+    const face = new THREE.Mesh(new THREE.CircleGeometry(3.7, 24), standard({ map: clockTex }));
     face.position.set(890, 47, 394.85);
     scene.add(rim, face);
-    rectBox({ x: 920, y: 394, w: 3, h: 0.6 }, 31, 4, lambert('#f4f4f2'));               // thermostat
-    rectBox({ x: 920.6, y: 394.6, w: 1.8, h: 0.1 }, 33, 1.4, lambert('#2a3a4a'));
-    cyl(1.4, 1, 905, WALL_H - 1.6, 455, lambert('#f1f1ee'), 16);                         // smoke detector
+    rectBox({ x: 920, y: 394, w: 3, h: 0.6 }, 31, 4, matte('#f4f4f2', 0.4, 0));               // thermostat
+    rectBox({ x: 920.6, y: 394.6, w: 1.8, h: 0.1 }, 33, 1.4, matte('#2a3a4a'));
+    cyl(1.4, 1, 905, WALL_H - 1.6, 455, matte('#f1f1ee'), 16);                         // smoke detector
   }
 
   // Faint red rings marking spawn points.
@@ -2000,6 +2084,68 @@ const MEETING_ROOM = { x: 64, y: 105, w: 187, h: 136 };  // R.02
     m.position.set(s.x, 0.2, s.y);
     scene.add(m);
   }
+}
+
+// The office is built from hundreds of little boxes. Now they're all in place, merge the ones that share a material
+// into single meshes, which saves far more draw calls than the shadows cost. Anything that moves or changes material
+// later (typing hands, light panels, screens, stand-ins waiting for their models) is left alone.
+// A roof slab to keep the sun out. The light meets its top face, well clear of the ceiling line, so none leaks in there.
+const roof = rectBox({ x: FX - 2, y: FY - 2, w: FW + 4, h: FH + 4 }, WALL_H + 0.1, 5, new THREE.MeshLambertMaterial({ color: '#8a8a86', shadowSide: THREE.FrontSide }));
+{
+  const skip = new Set([street, camera, ceiling, ...TYPING.map((t) => t.m), ...LIGHT_PANELS.map((p) => p.m), ...MONITORS.map((m) => m.mesh)]);
+  for (const f of Object.values(FURNITURE)) skip.add(f.standIns);
+  for (const o of scene.children) {
+    if (o !== street && o !== camera) o.traverse((c) => {
+      if (!c.isMesh || c === ceiling) return;
+      c.receiveShadow = true;
+      c.castShadow = ![].concat(c.material).some((m) => m.transparent || m.isMeshBasicMaterial);
+    });
+  }
+  const groups = new Map();
+  const collect = (o) => {
+    if (skip.has(o)) return;
+    if (o.isMesh && !o.isInstancedMesh && o.geometry.index && !Array.isArray(o.material) && !o.material.transparent) {
+      if (!groups.has(o.material)) groups.set(o.material, []);
+      groups.get(o.material).push(o);
+    }
+    o.children.forEach(collect);
+  };
+  scene.updateMatrixWorld(true);
+  collect(scene);
+  for (const [material, list] of groups) {
+    if (list.length < 2) continue;
+    const merged = new THREE.Mesh(mergeGeometries(list.map((o) => o.geometry.clone().applyMatrix4(o.matrixWorld))), material);
+    merged.castShadow = list[0].castShadow;
+    merged.receiveShadow = true;
+    for (const o of list) o.removeFromParent();
+    scene.add(merged);
+  }
+}
+
+// Draw the sun's shadows, and photograph the empty office from the open plan as the map its materials reflect.
+// Done on the next frame after `lightingStale` is set: at the start, and again once textures and furniture are in.
+let lightingStale = true, envTarget = null;
+THREE.DefaultLoadingManager.onLoad = () => { lightingStale = true; };
+loadFurniture().then(() => { lightingStale = true; });
+function bakeLighting() {
+  lightingStale = false;
+  const cube = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+  const cubeCam = new THREE.CubeCamera(1, 3000, cube);
+  cubeCam.position.set(890, 40, 335);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  dynamic.visible = camera.visible = false;
+  scene.environment = null;
+  sun.shadow.needsUpdate = true;
+  PANEL_MAT.on.color.multiplyScalar(3);  // so they show up in reflections
+  cubeCam.update(renderer, scene);
+  PANEL_MAT.on.color.multiplyScalar(1 / 3);
+  dynamic.visible = camera.visible = true;
+  const old = envTarget;
+  envTarget = pmrem.fromCubemap(cube.texture);
+  scene.environment = envTarget.texture;
+  if (old) old.dispose();
+  pmrem.dispose();
+  cube.dispose();
 }
 
 // Everything per-game lives in this group so a restart can clear it in one go.
@@ -2013,6 +2159,7 @@ function part(geo, mat, sx, sy, sz, x, y, z, parent) {
   const m = new THREE.Mesh(geo, mat);
   m.scale.set(sx, sy, sz);
   m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
   parent.add(m);
   return m;
 }
@@ -2054,14 +2201,14 @@ function makeBoxEnemy(e) {
   const T = ENEMY_TYPES[e.type];
   const k = T.height / 40;
   const shirtCol = new THREE.Color(T.body).offsetHSL(rand(-0.03, 0.03), rand(-0.15, 0.1), rand(-0.08, 0.08));
-  const shirt = new THREE.MeshLambertMaterial({ color: shirtCol, emissive: '#000000' });
-  const pants = new THREE.MeshLambertMaterial({ color: e.type === 'manager' ? '#1e2230' : pick(TROUSERS), emissive: '#000000' });
-  const skin = new THREE.MeshLambertMaterial({ color: pick(SKIN), emissive: '#000000' });
+  const shirt = standard({ color: shirtCol, emissive: '#000000' });
+  const pants = standard({ color: e.type === 'manager' ? '#1e2230' : pick(TROUSERS), emissive: '#000000' });
+  const skin = standard({ color: pick(SKIN), emissive: '#000000' });
   const g = new THREE.Group();
   const legL = limb(pants, 5 * k, 16 * k, 5 * k, 0, 16 * k, -4 * k, g);
   const legR = limb(pants, 5 * k, 16 * k, 5 * k, 0, 16 * k, 4 * k, g);
-  part(GEO.box, lambert('#1b1b1b'), 7 * k, 2 * k, 5.4 * k, 1 * k, -15 * k, 0, legL);  // shoes
-  part(GEO.box, lambert('#1b1b1b'), 7 * k, 2 * k, 5.4 * k, 1 * k, -15 * k, 0, legR);
+  part(GEO.box, matte('#1b1b1b'), 7 * k, 2 * k, 5.4 * k, 1 * k, -15 * k, 0, legL);  // shoes
+  part(GEO.box, matte('#1b1b1b'), 7 * k, 2 * k, 5.4 * k, 1 * k, -15 * k, 0, legR);
   part(GEO.box, shirt, 9 * k, 15 * k, 17 * k, 0, 23.5 * k, 0, g);
   // Head on its own pivot at the neck, so it can loll about (or come off).
   const head = new THREE.Group();
@@ -2070,28 +2217,28 @@ function makeBoxEnemy(e) {
   part(GEO.box, skin, 11 * k, 10 * k, 10 * k, 0.5 * k, 5 * k, 0, head);
   part(GEO.box, MAT.eye, 1, 2 * k, 2 * k, 6.1 * k, 6 * k, -2.5 * k, head);
   part(GEO.box, MAT.eye, 1, 2 * k, 2 * k, 6.1 * k, 6 * k, 2.5 * k, head);
-  part(GEO.box, lambert('#3a0d0d'), 1, 1.6 * k, 4.5 * k, 6.1 * k, 2.2 * k, 0, head);  // mouth
+  part(GEO.box, matte('#3a0d0d'), 1, 1.6 * k, 4.5 * k, 6.1 * k, 2.2 * k, 0, head);  // mouth
   const type = e.type;
   if (type === 'ceo') {
-    const grey = lambert('#b9bcc0');
+    const grey = matte('#b9bcc0', 0.3, 0.8);
     part(GEO.box, grey, 11.6 * k, 1.6 * k, 10.6 * k, 0.3 * k, 10.4 * k, 0, head);
     part(GEO.box, grey, 2 * k, 5 * k, 10.6 * k, -5 * k, 7 * k, 0, head);
   } else if (type === 'hr') {
-    const hair = lambert(pick(HAIR));
+    const hair = matte(pick(HAIR));
     part(GEO.box, hair, 11.6 * k, 2 * k, 10.6 * k, 0.3 * k, 10.6 * k, 0, head);
     part(GEO.box, hair, 3 * k, 13 * k, 11 * k, -5 * k, 4 * k, 0, head);  // long hair down the back
   } else if (Math.random() < 0.8) {
-    const hair = lambert(pick(HAIR));
+    const hair = matte(pick(HAIR));
     part(GEO.box, hair, 11.6 * k, 2 * k, 10.6 * k, 0.3 * k, 10.6 * k, 0, head);
     part(GEO.box, hair, 2 * k, 6 * k, 10.6 * k, -5 * k, 7 * k, 0, head);
   }
-  if (type === 'itguy' || Math.random() < 0.25) part(GEO.box, lambert('#111111'), 0.8, 1.2 * k, 9 * k, 6.4 * k, 7.2 * k, 0, head);  // glasses
+  if (type === 'itguy' || Math.random() < 0.25) part(GEO.box, matte('#111111'), 0.8, 1.2 * k, 9 * k, 6.4 * k, 7.2 * k, 0, head);  // glasses
   if (type === 'itguy') {
     // Headphones
-    const hp = lambert('#c43a3a');
+    const hp = matte('#c43a3a');
     part(GEO.box, hp, 4 * k, 4 * k, 1.6 * k, 0.5 * k, 6 * k, -5.6 * k, head);
     part(GEO.box, hp, 4 * k, 4 * k, 1.6 * k, 0.5 * k, 6 * k, 5.6 * k, head);
-    part(GEO.box, lambert('#2a2a2a'), 1.4 * k, 1.4 * k, 12 * k, 0.5 * k, 11.6 * k, 0, head);
+    part(GEO.box, matte('#2a2a2a'), 1.4 * k, 1.4 * k, 12 * k, 0.5 * k, 11.6 * k, 0, head);
   }
   // Arms stick straight out toward the player, zombie style.
   const armL = limb(shirt, 4 * k, 14 * k, 4 * k, 0, 29 * k, -10.5 * k, g);
@@ -2100,23 +2247,23 @@ function makeBoxEnemy(e) {
   part(GEO.box, skin, 4.2 * k, 3 * k, 4.2 * k, 0, -15.5 * k, 0, armR);
   armL.rotation.z = armR.rotation.z = Math.PI / 2;
   if (type === 'manager' || type === 'ceo') {
-    part(GEO.box, lambert(type === 'ceo' ? '#b0141c' : '#1d2c6b'), 1, 11 * k, 3 * k, 4.8 * k, 24 * k, 0, g);
-    part(GEO.box, lambert('#eeeeee'), 1, 3 * k, 6 * k, 4.6 * k, 29.5 * k, 0, g);
+    part(GEO.box, matte(type === 'ceo' ? '#b0141c' : '#1d2c6b'), 1, 11 * k, 3 * k, 4.8 * k, 24 * k, 0, g);
+    part(GEO.box, matte('#eeeeee'), 1, 3 * k, 6 * k, 4.6 * k, 29.5 * k, 0, g);
   } else if (type === 'hr') {
     // Clipboard held in front: her shield.
-    part(GEO.box, lambert('#8a6a3a'), 1.2, 15 * k, 12 * k, 7 * k, 22 * k, 0, g);
-    part(GEO.box, lambert('#f4f4f0'), 0.6, 12 * k, 10 * k, 7.7 * k, 21.5 * k, 0, g);
-    part(GEO.box, lambert('#9aa0a8'), 1.4, 1.6 * k, 4 * k, 7.2 * k, 29 * k, 0, g);
+    part(GEO.box, matte('#8a6a3a'), 1.2, 15 * k, 12 * k, 7 * k, 22 * k, 0, g);
+    part(GEO.box, matte('#f4f4f0'), 0.6, 12 * k, 10 * k, 7.7 * k, 21.5 * k, 0, g);
+    part(GEO.box, matte('#9aa0a8', 0.35, 0.7), 1.4, 1.6 * k, 4 * k, 7.2 * k, 29 * k, 0, g);
   } else if (type === 'itguy') {
-    part(GEO.box, lambert('#3fd36b'), 0.6, 4 * k, 6 * k, 4.7 * k, 25 * k, 0, g);  // logo on the t-shirt
+    part(GEO.box, matte('#3fd36b'), 0.6, 4 * k, 6 * k, 4.7 * k, 25 * k, 0, g);  // logo on the t-shirt
   } else if (type !== 'intern' && Math.random() < 0.3) {
-    part(GEO.box, lambert(pick(TIES)), 1, 10 * k, 2.6 * k, 4.8 * k, 24.5 * k, 0, g);
+    part(GEO.box, matte(pick(TIES)), 1, 10 * k, 2.6 * k, 4.8 * k, 24.5 * k, 0, g);
   } else if (type === 'intern' || ((type === 'walker' || type === 'runner') && Math.random() < 0.45)) {
     // Lanyard and ID badge
-    const strap = lambert(pick(['#2456b8', '#b82424', '#222222']));
+    const strap = matte(pick(['#2456b8', '#b82424', '#222222']));
     part(GEO.box, strap, 0.6, 7 * k, 0.8 * k, 4.7 * k, 27 * k, -2.5 * k, g);
     part(GEO.box, strap, 0.6, 7 * k, 0.8 * k, 4.7 * k, 27 * k, 2.5 * k, g);
-    part(GEO.box, lambert('#f2f2f2'), 0.8, 4 * k, 3.2 * k, 4.9 * k, 22.5 * k, 0, g);
+    part(GEO.box, matte('#f2f2f2'), 0.8, 4 * k, 3.2 * k, 4.9 * k, 22.5 * k, 0, g);
   }
   dynamic.add(g);
   return { kind: 'box', group: g, head, legL, legR, armL, armR, mats: [shirt, pants, skin], ...makeHpBar() };
@@ -2166,10 +2313,11 @@ function makeCharacter(e) {
   const mats = {};
   model.traverse((o) => {
     if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
     o.frustumCulled = false;  // bind-pose bounds don't follow the animation
     const name = o.material.name;
     if (name === 'Face') { o.material = MAT.eye; return; }  // the eyes: glowing red, like the box people's
-    mats[name] ??= new THREE.MeshLambertMaterial({ color: look[name] ?? o.material.color, emissive: '#000000', side: THREE.DoubleSide });
+    mats[name] ??= standard({ color: look[name] ?? o.material.color, emissive: '#000000', side: THREE.DoubleSide });
     o.material = mats[name];
   });
   model.scale.setScalar(s);
@@ -2179,17 +2327,17 @@ function makeCharacter(e) {
   // Head bone: its origin is the neck; the head itself spans about 0.15..1.25 above it, face toward +z.
   const head = model.getObjectByName('Head');
   if (e.type === 'itguy') {
-    const red = lambert('#c43a3a'), dark = lambert('#2a2a2a');
+    const red = matte('#c43a3a'), dark = matte('#2a2a2a');
     part(GEO.box, red, 0.18, 0.4, 0.4, -0.66, 0.65, 0, head);
     part(GEO.box, red, 0.18, 0.4, 0.4, 0.66, 0.65, 0, head);
     part(GEO.box, dark, 1.36, 0.1, 0.14, 0, 1.3, 0, head);
-    part(GEO.box, lambert('#111111'), 1.0, 0.1, 0.06, 0, 0.66, 0.56, head);  // glasses
+    part(GEO.box, matte('#111111'), 1.0, 0.1, 0.06, 0, 0.66, 0.56, head);  // glasses
   } else if (e.type === 'hr') {
     // Clipboard held in front: her shield.
     const k = T.height / 40;
-    part(GEO.box, lambert('#8a6a3a'), 1.2, 15 * k, 12 * k, 6 * k, 20 * k, 0, g);
-    part(GEO.box, lambert('#f4f4f0'), 0.6, 12 * k, 10 * k, 6.7 * k, 19.5 * k, 0, g);
-    part(GEO.box, lambert('#9aa0a8'), 1.4, 1.6 * k, 4 * k, 6.2 * k, 27 * k, 0, g);
+    part(GEO.box, matte('#8a6a3a'), 1.2, 15 * k, 12 * k, 6 * k, 20 * k, 0, g);
+    part(GEO.box, matte('#f4f4f0'), 0.6, 12 * k, 10 * k, 6.7 * k, 19.5 * k, 0, g);
+    part(GEO.box, matte('#9aa0a8', 0.35, 0.7), 1.4, 1.6 * k, 4 * k, 6.2 * k, 27 * k, 0, g);
   }
   const mixer = new THREE.AnimationMixer(model);
   const act = {};
@@ -2239,11 +2387,12 @@ const LOOSE_HAIR_GEO = new THREE.SphereGeometry(1.08, 10, 6, 0, Math.PI * 2, 0, 
 function makeLooseHead(m) {
   const h = new THREE.Group();
   const r = 0.62 * m.s;
-  const skin = new THREE.Mesh(LOOSE_HEAD_GEO, new THREE.MeshLambertMaterial({ color: m.skin }));
+  const skin = new THREE.Mesh(LOOSE_HEAD_GEO, standard({ color: m.skin }));
   skin.scale.set(r, r * 0.95, r);
+  skin.castShadow = skin.receiveShadow = true;
   h.add(skin);
   if (m.hair) {
-    const hair = new THREE.Mesh(LOOSE_HAIR_GEO, new THREE.MeshLambertMaterial({ color: m.hair }));
+    const hair = new THREE.Mesh(LOOSE_HAIR_GEO, standard({ color: m.hair }));
     hair.scale.setScalar(r);
     hair.rotation.z = 0.4;
     h.add(hair);
@@ -2258,18 +2407,18 @@ function makePickupMesh(type) {
   const inner = new THREE.Group();
   g.add(inner);
   if (type === 'coffee') {
-    const cup = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 4, 10, 16), lambert('#ffffff'));
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 4, 10, 16), matte('#ffffff'));
     inner.add(cup);
-    const coffee = new THREE.Mesh(new THREE.CircleGeometry(4.2, 16), lambert('#6b4423'));
+    const coffee = new THREE.Mesh(new THREE.CircleGeometry(4.2, 16), matte('#6b4423'));
     coffee.rotation.x = -Math.PI / 2;
     coffee.position.y = 4.6;
     inner.add(coffee);
-    const handle = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.9, 6, 12), lambert('#ffffff'));
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.9, 6, 12), matte('#ffffff'));
     handle.position.x = 5;
     inner.add(handle);
   } else {
-    part(GEO.box, lambert('#e0b12f'), 14, 8, 10, 0, 0, 0, inner);
-    part(GEO.box, lambert('#6a5010'), 14.4, 2, 10.4, 0, 1, 0, inner);
+    part(GEO.box, matte('#e0b12f'), 14, 8, 10, 0, 0, 0, inner);
+    part(GEO.box, matte('#6a5010'), 14.4, 2, 10.4, 0, 1, 0, inner);
   }
   // A soft glow disc underneath so pickups stand out across the room.
   const glow = new THREE.Mesh(GEO.decal, new THREE.MeshBasicMaterial({
@@ -2279,6 +2428,7 @@ function makePickupMesh(type) {
   glow.scale.setScalar(11);
   glow.position.y = 0.3;
   g.add(glow);
+  inner.traverse((o) => { o.castShadow = o.receiveShadow = true; });
   dynamic.add(g);
   return { group: g, inner };
 }
@@ -2288,13 +2438,14 @@ const gun = new THREE.Group();
 // One model per weapon (gun-local units, barrel along -z); `muzzle`/`muzzleY` are where the flash goes.
 // These box guns show until the real models (below) load, and stay if they fail to.
 const GUN_MODELS = [];
+const GUN_FINISH = { roughness: 0.38, metalness: 0.55, envMapIntensity: 1.3 };
 {
-  const dark = new THREE.MeshLambertMaterial({ color: '#2a2d33' });
-  const steel = new THREE.MeshLambertMaterial({ color: '#4b5058' });
-  const grip = new THREE.MeshLambertMaterial({ color: '#4a3a2c' });
-  const wood = new THREE.MeshLambertMaterial({ color: '#7a4f2a' });
-  const olive = new THREE.MeshLambertMaterial({ color: '#4d5634' });
-  const sight = lambert('#e8344a');
+  const dark = standard({ color: '#2a2d33' });
+  const steel = standard({ color: '#4b5058' });
+  const grip = standard({ color: '#4a3a2c' });
+  const wood = standard({ color: '#7a4f2a' });
+  const olive = standard({ color: '#4d5634' });
+  const sight = matte('#e8344a');
   const model = (muzzle, build, scale = 1) => {
     const g = new THREE.Group(); build(g); g.scale.setScalar(scale); g.visible = false; gun.add(g);
     GUN_MODELS.push({ g, scale, len: -muzzle, muzzle: muzzle * scale, muzzleY: 0.4 });
@@ -2344,7 +2495,7 @@ const GUN_FILES = [
   const loader = new GLTFLoader(), v = new THREE.Vector3();
   GUN_FILES.forEach(({ name, len }, i) => loader.loadAsync(`models/guns/${name}.glb`).then((gltf) => {
     const slot = GUN_MODELS[i], m = gltf.scene;
-    m.traverse((o) => { if (o.isMesh) o.material = new THREE.MeshLambertMaterial({ color: o.material.color }); });
+    m.traverse((o) => { if (o.isMesh) { o.material = standard({ color: o.material.color, ...GUN_FINISH }); o.receiveShadow = true; } });
     m.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(m);
     // Muzzle height: the middle of the vertices at the very front of the barrel.
@@ -2395,7 +2546,7 @@ const FLASH_TEX = (() => {
   return new THREE.CanvasTexture(c);
 })();
 const muzzleFlash = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 4.5), new THREE.MeshBasicMaterial({
-  map: FLASH_TEX, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  map: FLASH_TEX, toneMapped: false, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
 }));
 muzzleFlash.position.set(0, 0.4, -15.5);
 muzzleFlash.visible = false;
@@ -2403,14 +2554,15 @@ gun.add(muzzleFlash);
 // Stapler for melee, swung across the view from the right.
 const stapler = new THREE.Group();
 {
-  part(GEO.box, lambert('#1c1c1f'), 2.2, 1.2, 9, 0, 0, 0, stapler);
-  const top = part(GEO.box, lambert('#9aa0a8'), 2.3, 1.5, 8.6, 0, 1.4, -0.2, stapler);
+  part(GEO.box, matte('#1c1c1f'), 2.2, 1.2, 9, 0, 0, 0, stapler);
+  const top = part(GEO.box, matte('#9aa0a8', 0.35, 0.7), 2.3, 1.5, 8.6, 0, 1.4, -0.2, stapler);
   top.rotation.x = 0.08;
-  part(GEO.box, lambert('#c0242a'), 2.4, 0.6, 2.4, 0, 1.6, 3.2, stapler);
+  part(GEO.box, matte('#c0242a'), 2.4, 0.6, 2.4, 0, 1.6, 3.2, stapler);
   stapler.scale.setScalar(0.34);
   stapler.visible = false;
   camera.add(stapler);
 }
+for (const o of [gun, stapler]) o.traverse((c) => { c.castShadow = false; });  // held too close to cast a sensible shadow
 function showGun() {
   const w = player.w;
   GUN_MODELS.forEach((m, i) => { m.g.visible = i === w; });
@@ -2667,7 +2819,7 @@ function spawnEnemy(type, x, y) {
 
 // Things enemies throw at you: memos (managers, the CEO) and keyboards (IT).
 const KEYBOARD_GEO = new THREE.BoxGeometry(14, 1.6, 5);
-const KEYBOARD_MAT = [lambert('#2a2b30'), lambert('#2a2b30'), lambert('#8a8d94'), lambert('#2a2b30'), lambert('#2a2b30'), lambert('#2a2b30')];
+const KEYBOARD_MAT = [matte('#2a2b30'), matte('#2a2b30'), matte('#8a8d94'), matte('#2a2b30'), matte('#2a2b30'), matte('#2a2b30')];
 function throwThing(e, a, kind, speed, dmg, h) {
   const mesh = kind === 'keyboard' ? new THREE.Mesh(KEYBOARD_GEO, KEYBOARD_MAT) : new THREE.Mesh(GEO.memo, MAT.memo);
   dynamic.add(mesh);
@@ -2898,10 +3050,11 @@ function clearHoles() {
 
 // Paper sheets knocked off desks; they flutter down and lie on the floor for a while.
 const PAPER_GEO = new THREE.PlaneGeometry(5, 7);
-const PAPER_MAT = new THREE.MeshLambertMaterial({ color: '#f6f6f2', side: THREE.DoubleSide });
+const PAPER_MAT = standard({ color: '#f6f6f2', side: THREE.DoubleSide });
 function paperBurst(x, y, h, n) {
   for (let i = 0; i < n; i++) {
     const mesh = new THREE.Mesh(PAPER_GEO, PAPER_MAT);
+    mesh.castShadow = mesh.receiveShadow = true;
     dynamic.add(mesh);
     papers.push({
       x: x + rand(-4, 4), y: y + rand(-4, 4), z: h + 1, vx: rand(-50, 50), vy: rand(-50, 50), vz: rand(40, 90),
@@ -2984,7 +3137,7 @@ function shoot() {
 // Spent brass (or a red shotgun shell) flips out to the right and rattles on the floor.
 function ejectCasing(shell) {
   const c = Math.cos(player.yaw), s = Math.sin(player.yaw);
-  const mesh = new THREE.Mesh(GEO.particle, lambert(shell ? '#b8282a' : '#c9a23a'));
+  const mesh = new THREE.Mesh(GEO.particle, matte(shell ? '#b8282a' : '#c9a23a', 0.3, shell ? 0 : 0.8));
   dynamic.add(mesh);
   particles.push({
     x: player.x + c * 7 - s * 3, y: player.y + s * 7 + c * 3, z: EYE_H - 5,
@@ -3906,18 +4059,19 @@ function skyAt(t, out) {
   return out.copy(SKY_STOPS[SKY_STOPS.length - 1][1]);
 }
 // Outdoor materials darken at night (the indoor lights stay on, so the lights themselves can't change).
+const STREET_GAIN = 1.9;  // the lights are balanced for indoors, which leaves the street a little dark
 let streetMats = null, streetShade = -1;
 function shadeStreet(f) {
   if (!streetMats) {
     const set = new Set();
     street.traverse((o) => { if (o.material) for (const m of [].concat(o.material)) if (m !== LAMP_HEAD && m.color) set.add(m); });
-    streetMats = [...set].map((m) => ({ m, base: m.color.clone() }));
+    streetMats = [...set].map((m) => ({ m, base: m.color.clone().multiplyScalar(m.isMeshLambertMaterial ? STREET_GAIN : 1) }));
   }
   if (Math.abs(f - streetShade) < 0.004) return;
   streetShade = f;
   for (const { m, base } of streetMats) m.color.copy(base).multiplyScalar(f);
 }
-const CEILING_DAY = new THREE.Color('#e4e5e6');
+const CEILING_DAY = new THREE.Color('#c3c3c1');
 function updateMood(dt) {
   const w = state === 'title' ? 0 : wave;
   const target = clamp((w - 1) / 7, 0, 1);
@@ -3925,16 +4079,17 @@ function updateMood(dt) {
   const t = mood.night;
   skyAt(t, scene.background);
   scene.fog.color.copy(scene.background);
-  sun.intensity = 1.4 - 1.2 * t;
-  sun.color.set('#ffffff').lerp(tmpC.set('#ffb070'), clamp(t * 2.5, 0, 1) * (1 - clamp((t - 0.5) * 2, 0, 1))).lerp(tmpC.set('#6a7ab0'), clamp((t - 0.5) * 2, 0, 1));
-  hemi.intensity = 1.5 - 0.3 * t;
+  sun.intensity = 4 - 3.6 * t;
+  sun.color.set('#ffe9c8').lerp(tmpC.set('#ffb070'), clamp(t * 2.5, 0, 1) * (1 - clamp((t - 0.5) * 2, 0, 1))).lerp(tmpC.set('#6a7ab0'), clamp((t - 0.5) * 2, 0, 1));
+  hemi.intensity = 0.55 - 0.1 * t;
   const nightF = clamp((t - 0.45) * 2.2, 0, 1);
   LAMP_HEAD.emissive.set('#ffe2a0').multiplyScalar(nightF);
   shadeStreet(1 - 0.86 * clamp(t * 1.3, 0, 1));
   const emergency = w >= 6 && state !== 'title';
   const pulse = 0.5 + 0.5 * Math.sin(time * 3);
   amb.color.set('#ffffff');
-  if (emergency) amb.color.lerp(tmpC.set('#ff6050'), 0.25 + 0.25 * pulse);
+  panelLight.color.set('#fff8ec');
+  if (emergency) for (const l of [amb, panelLight]) l.color.lerp(tmpC.set('#ff6050'), 0.25 + 0.25 * pulse);
   PANEL_MAT.red.color.set('#ff2a2a').multiplyScalar(0.35 + 0.65 * pulse);
   ceiling.material.color.copy(CEILING_DAY);
   if (emergency) ceiling.material.color.lerp(tmpC.set('#a86a66'), 0.2 + 0.25 * pulse);
@@ -3950,6 +4105,7 @@ function updateMood(dt) {
 }
 
 function render() {
+  if (lightingStale) bakeLighting();
   syncScene();
   const nowT = performance.now() / 1000;
   updateMood(Math.min(0.25, nowT - (render.last || nowT)));
@@ -3983,4 +4139,4 @@ function frame(now) {
 requestAnimationFrame(frame);
 
 // Exposed for debugging from the console.
-window.officeSiege = { get mood() { return { night: mood.night, shade: streetShade, mats: streetMats && streetMats.length, bg: scene.background.getHexString() }; }, get perkChoices() { return perkChoices; }, setWave: (w) => { wave = w; }, spawn: (t, x, y) => spawnEnemy(t, x, y), get corpses() { return corpses; }, get wave() { return wave; }, set wave(v) { wave = v; }, startWave: () => startWave(), get state() { return state; }, get player() { return player; }, get enemies() { return enemies; }, kill: (i = 0, head = false) => killEnemy(i, { vx: Math.cos(player.yaw) * BULLET.speed, vy: Math.sin(player.yaw) * BULLET.speed, head }) };
+window.officeSiege = { get drawInfo() { return { ...renderer.info.render, env: !!scene.environment, furniture: Object.fromEntries(Object.entries(FURNITURE).map(([k, f]) => [k, f.standIns.parent ? 'boxes' : f.spots.length])) }; }, get mood() { return { night: mood.night, shade: streetShade, mats: streetMats && streetMats.length, bg: scene.background.getHexString() }; }, get perkChoices() { return perkChoices; }, setWave: (w) => { wave = w; }, spawn: (t, x, y) => spawnEnemy(t, x, y), get corpses() { return corpses; }, get wave() { return wave; }, set wave(v) { wave = v; }, startWave: () => startWave(), get state() { return state; }, get player() { return player; }, get enemies() { return enemies; }, kill: (i = 0, head = false) => killEnemy(i, { vx: Math.cos(player.yaw) * BULLET.speed, vy: Math.sin(player.yaw) * BULLET.speed, head }) };
